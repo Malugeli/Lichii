@@ -6588,9 +6588,11 @@ void MainWindow::PrepareShaderPrecache(u64 title_id, const std::filesystem::path
     // EDEN_NX2_PREDICT_SPIRV: the game's graphics programs, for the pipeline cache's diagnostic.
     if (title_id != 0 && std::getenv("EDEN_NX2_PREDICT_SPIRV") != nullptr) {
         ShaderWarm::BuildPredictInventory(*QtCommon::system, game_path, title_id);
-    } else if (title_id != 0 && std::getenv("EDEN_NX2_GRAPHICS_PRECOMPILE") != nullptr) {
-        // EDEN_NX2_GRAPHICS_PRECOMPILE: the renderer builds the inventory only when its
-        // precompile marker (game version, translation build, driver) is stale.
+    } else if (title_id != 0 && (std::getenv("EDEN_NX2_GRAPHICS_PRECOMPILE") != nullptr ||
+                                 ShaderWarm::ComputePrecompileRequested())) {
+        // EDEN_NX2_GRAPHICS_PRECOMPILE / EDEN_NX2_COMPUTE_PRECOMPILE: the renderer builds the
+        // inventory only when a precompile marker (game version, translation build, driver) is
+        // stale.
         std::error_code ec;
         const auto size = std::filesystem::file_size(game_path, ec);
         const auto time = std::filesystem::last_write_time(game_path, ec);

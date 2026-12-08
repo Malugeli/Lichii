@@ -367,6 +367,38 @@ u64 GenericEnvironment::CalculateHash() const {
     return Common::CityHash64(data.get(), size);
 }
 
+std::string GenericEnvironment::DescribeReads() const {
+    std::string out = fmt::format("lm={} lmh={} sm={} wg={},{},{} tb={}", local_memory_size,
+                                  local_memory_high_size, shared_memory_size, workgroup_size[0],
+                                  workgroup_size[1], workgroup_size[2], texture_bound);
+    const auto sorted = [](const auto& map) {
+        std::vector<std::pair<u64, u64>> items;
+        for (const auto& [key, value] : map) {
+            items.emplace_back(static_cast<u64>(key), static_cast<u64>(value));
+        }
+        std::ranges::sort(items);
+        return items;
+    };
+    out += " tex=";
+    for (const auto& [handle, type] : sorted(texture_types)) {
+        out += fmt::format("{:x}:{},", handle, type);
+    }
+    out += " pf=";
+    for (const auto& [handle, format] : sorted(texture_pixel_formats)) {
+        out += fmt::format("{:x}:{},", handle, format);
+    }
+    out += " cb=";
+    for (const auto& [key, value] : sorted(cbuf_values)) {
+        out += fmt::format("{}:{:x}={:x},", key >> 32, key & 0xffffffff, value);
+    }
+    out += " sp=";
+    for (const auto& [key, value] : sorted(storage_pointer_types)) {
+        out += fmt::format("{:x}={},", key, value);
+    }
+    out += fmt::format(" repl={}", cbuf_replacements.size());
+    return out;
+}
+
 void GenericEnvironment::Dump(u64 pipeline_hash, u64 shader_hash) {
     DumpImpl(pipeline_hash, shader_hash, code, read_highest, read_lowest, initial_offset, stage);
 }
@@ -1419,6 +1451,18 @@ std::vector<u64> FileEnvironment::MappedStoragePointerKeys() const {
     return VideoCommon::MappedStoragePointerKeys(storage_pointer_types);
 }
 
+/// A guessed storage pointer classification: the title's recorded answer for the slot when the
+/// guess has those, else the guess for the bank.
+static bool GuessStoragePointer(const GuessMissing& guess, u64 key, u32 index) {
+    if (guess.storage_pointer_slots != nullptr) {
+        if (const auto it = guess.storage_pointer_slots->find(key);
+            it != guess.storage_pointer_slots->end()) {
+            return it->second != 0;
+        }
+    }
+    return index == 0 ? guess.storage_pointer_bank0 : guess.storage_pointer_other;
+}
+
 /// Recorded classification of the constant buffer word at `index`/`offset` as a storage buffer
 /// pointer. Without a record, the guess when one is set, else throws.
 bool FileEnvironment::IsCbufStorageBufferPointer(u32 index, u32 offset) {
@@ -1437,7 +1481,7 @@ bool FileEnvironment::IsCbufStorageBufferPointer(u32 index, u32 offset) {
     }
     if (it == storage_pointer_types.end()) {
         if (guess) {
-            return index == 0 ? guess->storage_pointer_bank0 : guess->storage_pointer_other;
+            return GuessStoragePointer(*guess, MakeCbufKey(index, offset), index);
         }
         lacks_recorded_value = true;
         throw Shader::LogicError("Uncached storage pointer classification");
@@ -1462,7 +1506,7 @@ bool FileEnvironment::IsCbufIndirectStorageBufferPointer(u32 index, u32 offset, 
     }
     if (it == storage_pointer_types.end()) {
         if (guess) {
-            return index == 0 ? guess->storage_pointer_bank0 : guess->storage_pointer_other;
+            return GuessStoragePointer(*guess, MakeIndirectCbufKey(index, offset, indirect), index);
         }
         lacks_recorded_value = true;
         throw Shader::LogicError("Uncached storage pointer table classification");

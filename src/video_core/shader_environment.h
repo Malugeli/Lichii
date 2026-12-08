@@ -115,6 +115,9 @@ public:
     /// Writes the environment, with the host's Shader::HostTranslateInfo::EnvironmentReadProperties
     void Serialize(std::ostream& file, u32 read_properties) const;
 
+    /// EDEN_NX2_COMPUTE_SPIRV_LOG: the sizes and the reads translation made, on one line
+    [[nodiscard]] std::string DescribeReads() const;
+
     bool HasHLEMacroState() const override {
         return has_hle_engine_state;
     }
@@ -250,6 +253,9 @@ struct GuessMissing {
     Shader::TexturePixelFormat pixel_format{static_cast<Shader::TexturePixelFormat>(16)};
     bool storage_pointer_bank0{true};  ///< Bank 0 always held storage pointers in the test title's records
     bool storage_pointer_other{false}; ///< Banks 1-4 never did (95% identical SPIR-V offline)
+    /// EDEN_NX2_COMPUTE_PRECOMPILE: storage pointer classifications by slot key, as the title's
+    /// recorded compute pipelines answered them, before the two guesses above
+    const ::Common::unordered_map<u64, u8>* storage_pointer_slots{};
 };
 
 /// EDEN_NX2_PREDICT_SPIRV: what a FileEnvironment that answers every read with its guesses
@@ -384,6 +390,11 @@ public:
     bool HasNativeInstructions() const override;
 
     void Dump(u64 pipeline_hash, u64 shader_hash) override;
+
+    /// The recorded storage pointer classifications (IsCbufStorageBufferPointer answers)
+    [[nodiscard]] const ::Common::unordered_map<u64, u8>& StoragePointerTypes() const noexcept {
+        return storage_pointer_types;
+    }
 
     /// Whether a native compute translation asked for the local memory layout the record lacks
     [[nodiscard]] bool LacksLocalMemoryLayout() const noexcept {

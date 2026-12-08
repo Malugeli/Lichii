@@ -201,9 +201,14 @@ struct InventoryProgram {
 
 /// Lists every distinct graphics program of the game files (EDEN_NX2_PREDICT_SPIRV), for
 /// PredictInventory. Runs on the calling thread. Writes an empty precache file to a temporary
-/// folder, never the title's.
+/// folder, never the title's. With ComputePrecompileRequested, the same pass converts the
+/// compute programs too and writes the title's precache file (ComputeWarmPath).
 void BuildPredictInventory(Core::System& system, const std::filesystem::path& game_path,
                            u64 title_id);
+
+/// EDEN_NX2_COMPUTE_PRECOMPILE: the game files' compute programs are compiled before the game
+/// starts, from the precache file the inventory pass writes.
+[[nodiscard]] bool ComputePrecompileRequested();
 
 /// The list BuildPredictInventory made, null before it ran
 const std::vector<InventoryProgram>* PredictInventory();
@@ -212,8 +217,8 @@ const std::vector<InventoryProgram>* PredictInventory();
 /// and mesh program), as sorted indices into PredictInventory; null before it ran
 const std::vector<std::vector<u32>>* PredictGroups();
 
-/// EDEN_NX2_GRAPHICS_PRECOMPILE: the frontend leaves the inventory build to the renderer, which
-/// runs it only when its precompile marker is stale. `game_identity` names the game files'
+/// EDEN_NX2_GRAPHICS_PRECOMPILE / EDEN_NX2_COMPUTE_PRECOMPILE: the frontend leaves the inventory
+/// build to the renderer, which runs it only when a precompile marker is stale. `game_identity` names the game files'
 /// version (path, size and time of the game file).
 void SetInventorySource(std::string game_identity, std::function<void()> build);
 std::string InventoryGameIdentity();
