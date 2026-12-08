@@ -108,6 +108,7 @@ add_library(
     range_sets.inc
     recommended_settings.cpp
     recommended_settings.h
+    guest_present_hook.h
     ring_buffer.h
     ${CMAKE_CURRENT_BINARY_DIR}/scm_rev.cpp
     scm_rev.h

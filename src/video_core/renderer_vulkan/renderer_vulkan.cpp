@@ -25,6 +25,7 @@
 #include "video_core/capture.h"
 #include "video_core/gpu.h"
 #include "video_core/gpu_split.h"
+#include "video_core/nx2_hitch_log.h"
 #include "video_core/nx2_profile.h"
 #include "video_core/present.h"
 #include "video_core/render_trace.h"
@@ -279,6 +280,7 @@ try
 }
 
 RendererVulkan::~RendererVulkan() {
+    VideoCommon::HitchLog::Finish();
     scheduler.RegisterOnSubmit([] {});
 #ifdef HAS_FLYHIGH
     frame_gen.DrainFlyHighSubmissions();
@@ -292,6 +294,9 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
         return;
     }
     FastLinkReplace::OnFrame();
+    if (VideoCommon::HitchLog::Enabled()) {
+        VideoCommon::HitchLog::OnFrame();
+    }
     const bool trace = Common::DkbFrameTrace::Enabled();
     const auto entered = trace ? std::chrono::steady_clock::now()
                                : std::chrono::steady_clock::time_point{};

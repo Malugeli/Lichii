@@ -36,6 +36,7 @@
 #include "common/logging.h"
 #include "common/settings.h"
 #include "shader_recompiler/exception.h"
+#include "video_core/nx2_hitch_log.h"
 
 namespace Vulkan {
 
@@ -953,6 +954,9 @@ ComputePipeline::ConfigureResult ComputePipeline::FinishConfigure(
         // Wait for the pipeline to be built
         scheduler.Record([this](vk::CommandBuffer) {
             const VideoCommon::Nx2Profile::Scope scope{VideoCommon::Nx2Profile::Zone::PipelineWait};
+            // EDEN_NX2_HITCH_LOG: the frames this wait holds
+            const VideoCommon::HitchLog::BlockScope hitch{VideoCommon::HitchLog::Kind::ComputeWait,
+                                                          shader_hash};
             const auto begin = std::chrono::steady_clock::now();
             if (jobs) {
                 // Raised to NeedNow, and built here unless a driver worker builds it already

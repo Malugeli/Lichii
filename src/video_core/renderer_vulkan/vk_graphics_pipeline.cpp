@@ -46,6 +46,7 @@
 #include "common/settings.h"
 #include "shader_recompiler/exception.h"
 #include "video_core/nx2_fast_draw.h"
+#include "video_core/nx2_hitch_log.h"
 #include "video_core/nx2_profile.h"
 
 #if defined(__clang__) && defined(NDEBUG)
@@ -3122,7 +3123,11 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
                 scheduler.Record([this](vk::CommandBuffer) {
                     const VideoCommon::Nx2Profile::Scope scope{
                         VideoCommon::Nx2Profile::Zone::PipelineWait};
+                    VideoCommon::HitchLog::BlockScope hitch{
+                        VideoCommon::HitchLog::Kind::MeshWait,
+                        VideoCommon::HitchLog::Enabled() ? key.Hash() : 0};
                     build->Wait(!worker_only_build);
+                    hitch.SetFastLinked(IsFastLinked());
                 });
             }
             scheduler.Record(std::move(dispatch));
@@ -3202,12 +3207,17 @@ void GraphicsPipeline::RecordBinding(const PreparedBinding& binding,
         // Wait for the pipeline to be built
         scheduler.Record([this](vk::CommandBuffer) {
             const VideoCommon::Nx2Profile::Scope scope{VideoCommon::Nx2Profile::Zone::PipelineWait};
+            // EDEN_NX2_HITCH_LOG: the frames this wait holds
+            VideoCommon::HitchLog::BlockScope hitch{
+                VideoCommon::HitchLog::Kind::GraphicsWait,
+                VideoCommon::HitchLog::Enabled() ? key.Hash() : 0};
             const auto begin = std::chrono::steady_clock::now();
             build->Wait(!worker_only_build);
             hold_time_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                        std::chrono::steady_clock::now() - begin)
                                        .count(),
                                    std::memory_order::relaxed);
+            hitch.SetFastLinked(IsFastLinked());
         });
     }
     const bool is_rescaling = binding.is_rescaling;

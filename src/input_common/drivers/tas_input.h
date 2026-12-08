@@ -3,6 +3,8 @@
 #pragma once
 
 #include <array>
+#include <cstdio>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -144,6 +146,16 @@ private:
      */
     void LoadTasFile(size_t player_index, size_t file_index);
 
+    /// Parses a script's text into one command per frame (gaps filled with empty commands)
+    std::vector<TASCommand> ParseTasText(const std::string& text) const;
+
+    /// The gameplay harness (EDEN_NX2_TAS_RECORD=<file> / EDEN_NX2_TAS_PLAY=<file>): records or
+    /// plays player 1 per guest present, from the first one, without hotkeys.
+    void StartHarness();
+    static void OnGuestPresentThunk(void* context, u64 present);
+    void OnGuestPresent(u64 present);
+    void ApplyCommand(size_t port, const TASCommand& command);
+
     /**
      * Writes a TAS file from the recorded commands
      * @param file_name Name of the file to be written
@@ -195,5 +207,14 @@ private:
     std::vector<TASCommand> record_commands{};
     size_t current_command{0};
     TASCommand last_input{}; // only used for recording
+    std::mutex last_input_mutex;
+
+    bool harness_record{false};
+    bool harness_play{false};
+    bool harness_play_done{false};
+    std::FILE* harness_record_file{};
+    u64 harness_recorded{};
+    u64 harness_base{~0ULL};
+    std::vector<TASCommand> harness_script;
 };
 } // namespace InputCommon::TasInput

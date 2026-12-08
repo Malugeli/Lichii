@@ -47,6 +47,7 @@
 #include "shader_recompiler/exception.h"
 #include "shader_recompiler/frontend/maxwell/control_flow.h"
 #include "video_core/nx2_compute_writes.h"
+#include "video_core/nx2_hitch_log.h"
 #include "shader_recompiler/frontend/maxwell/translate_program.h"
 #include "shader_recompiler/ir_opt/passes.h"
 #include "shader_recompiler/program_header.h"
@@ -7080,6 +7081,23 @@ std::string FormatRuntimeBuilds(const RuntimeBuildCounts& counts) {
 void ReportRuntimePipeline(RuntimeBuild kind, std::chrono::steady_clock::duration elapsed,
                            std::string_view shaders, std::chrono::nanoseconds translation_wait,
                            std::chrono::nanoseconds stage_translation) try {
+    // EDEN_NX2_HITCH_LOG: the GPU thread was busy with this build until now
+    if (VideoCommon::HitchLog::Enabled()) {
+        using HitchKind = VideoCommon::HitchLog::Kind;
+        constexpr std::array<HitchKind, 6> hitch_kinds{
+            HitchKind::GpuRecorded, HitchKind::GpuNew,  HitchKind::GpuEvicted,
+            HitchKind::GpuCompute,  HitchKind::GpuKept, HitchKind::GpuPrebuild,
+        };
+        u64 hash = 0;
+        constexpr std::string_view prefix = "pipeline=";
+        if (shaders.starts_with(prefix)) {
+            hash = std::strtoull(std::string{shaders.substr(prefix.size(), 16)}.c_str(), nullptr,
+                                 16);
+        }
+        const auto end = std::chrono::steady_clock::now();
+        VideoCommon::HitchLog::AddBlock(hitch_kinds[static_cast<size_t>(kind)], hash, -1,
+                                        end - elapsed, end);
+    }
     auto& builds = runtime_builds;
     std::scoped_lock lock{builds.mutex};
     const size_t index = static_cast<size_t>(kind);

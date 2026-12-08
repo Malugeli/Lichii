@@ -3,6 +3,7 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstdlib>
 #include <cstring>
 #include <sstream>
 #include <fmt/ranges.h>
@@ -10,6 +11,7 @@
 #include "common/fs/file.h"
 #include "common/fs/fs_types.h"
 #include "common/fs/path_util.h"
+#include "common/guest_present_hook.h"
 #include "common/logging.h"
 #include "common/settings.h"
 #include "input_common/drivers/tas_input.h"
@@ -59,6 +61,7 @@ Tas::Tas(std::string input_engine_) : InputEngine(std::move(input_engine_)) {
         PreSetController(identifier);
     }
     ClearInput();
+    StartHarness();
     if (!Settings::values.tas_enable) {
         needs_reset = true;
         return;
@@ -67,7 +70,112 @@ Tas::Tas(std::string input_engine_) : InputEngine(std::move(input_engine_)) {
 }
 
 Tas::~Tas() {
+    if (harness_record || harness_play) {
+        Common::GuestPresentHook::Set(nullptr, nullptr);
+    }
+    if (harness_record_file != nullptr) {
+        std::fclose(harness_record_file);
+        LOG_INFO(Input, "TAS HARNESS record closed: {} frames", harness_recorded);
+    }
     Stop();
+}
+
+// EDEN_NX2_TAS_RECORD=<file>: player 1's controller state is written to <file> at every guest
+// present, from the first one (line N = the state at present N+1, which the guest reads in its
+// next frame). EDEN_NX2_TAS_PLAY=<file>: line N is applied to player 1 (and handheld) at guest
+// present N+1. Both step on guest presents (Common::GuestPresentHook), not on presented host
+// frames, so a frame held by a pipeline build delays the script with the game instead of letting
+// it run ahead. Both force tas_enable and disable the hotkeys; the script format is the TAS one.
+void Tas::StartHarness() {
+    const char* const record = std::getenv("EDEN_NX2_TAS_RECORD");
+    const char* const play = std::getenv("EDEN_NX2_TAS_PLAY");
+    if (play != nullptr && play[0] != '\0') {
+        const std::string text =
+            Common::FS::ReadStringFromFile(std::string{play}, Common::FS::FileType::BinaryFile);
+        harness_script = ParseTasText(text);
+        harness_play = true;
+        LOG_INFO(Input, "TAS HARNESS play: {} frames from {}", harness_script.size(), play);
+        if (harness_script.empty()) {
+            LOG_ERROR(Input, "TAS HARNESS play: script {} is empty or missing", play);
+        }
+    } else if (record != nullptr && record[0] != '\0') {
+        harness_record_file = std::fopen(record, "wb");
+        if (harness_record_file == nullptr) {
+            LOG_ERROR(Input, "TAS HARNESS record: cannot open {}", record);
+            return;
+        }
+        harness_record = true;
+        LOG_INFO(Input, "TAS HARNESS record to {}", record);
+    } else {
+        return;
+    }
+    Settings::values.tas_enable = true;
+    Common::GuestPresentHook::Set(&Tas::OnGuestPresentThunk, this);
+}
+
+void Tas::OnGuestPresentThunk(void* context, u64 present) {
+    static_cast<Tas*>(context)->OnGuestPresent(present);
+}
+
+void Tas::OnGuestPresent(u64 present) {
+    if (harness_base == ~0ULL) {
+        harness_base = present - 1; // The first present seen is frame 0
+    }
+    const u64 frame = present - 1 - harness_base;
+    if (harness_record) {
+        TASCommand input;
+        {
+            std::scoped_lock lock{last_input_mutex};
+            input = last_input;
+        }
+        const std::string line =
+            fmt::format("{} {} {} {}\n", frame, WriteCommandButtons(input.buttons),
+                        WriteCommandAxis(input.l_axis), WriteCommandAxis(input.r_axis));
+        std::fwrite(line.data(), 1, line.size(), harness_record_file);
+        ++harness_recorded;
+        current_command = static_cast<size_t>(harness_recorded);
+        if (harness_recorded % 60 == 0) {
+            std::fflush(harness_record_file);
+        }
+        if (harness_recorded == 1 || harness_recorded % 3600 == 0) {
+            LOG_INFO(Input, "TAS HARNESS recorded {} frames (guest present {})",
+                     harness_recorded, present);
+        }
+        return;
+    }
+    if (!harness_play || harness_play_done) {
+        return;
+    }
+    if (frame < harness_script.size()) {
+        const TASCommand& command = harness_script[frame];
+        ApplyCommand(0, command); // Player 1
+        ApplyCommand(8, command); // Handheld
+        current_command = static_cast<size_t>(frame + 1);
+        if (frame == 0 || (frame + 1) % 3600 == 0) {
+            LOG_INFO(Input, "TAS HARNESS play frame {}/{} (guest present {})", frame + 1,
+                     harness_script.size(), present);
+        }
+        return;
+    }
+    harness_play_done = true;
+    ClearInput();
+    LOG_INFO(Input, "TAS HARNESS play finished: {} frames (guest present {})",
+             harness_script.size(), present);
+}
+
+void Tas::ApplyCommand(size_t port, const TASCommand& command) {
+    const PadIdentifier identifier{
+        .guid = Common::UUID{},
+        .port = port,
+        .pad = 0,
+    };
+    for (std::size_t i = 0; i < sizeof(command.buttons) * 8; ++i) {
+        SetButton(identifier, static_cast<int>(i), (command.buttons & (1LLU << i)) != 0);
+    }
+    SetTasAxis(identifier, TasAxis::StickX, command.l_axis.x);
+    SetTasAxis(identifier, TasAxis::StickY, command.l_axis.y);
+    SetTasAxis(identifier, TasAxis::SubstickX, command.r_axis.x);
+    SetTasAxis(identifier, TasAxis::SubstickY, command.r_axis.y);
 }
 
 void Tas::LoadTasFiles() {
@@ -81,16 +189,23 @@ void Tas::LoadTasFiles() {
 }
 
 void Tas::LoadTasFile(size_t player_index, size_t file_index) {
-    commands[player_index].clear();
-
-    std::string file = Common::FS::ReadStringFromFile(
+    const std::string file = Common::FS::ReadStringFromFile(
         Common::FS::GetEdenPath(Common::FS::EdenPath::TASDir) /
             fmt::format("script{}-{}.txt", file_index, player_index + 1),
         Common::FS::FileType::BinaryFile);
+    commands[player_index] = ParseTasText(file);
+    LOG_INFO(Input, "TAS file loaded! {} frames", commands[player_index].size());
+}
+
+std::vector<Tas::TASCommand> Tas::ParseTasText(const std::string& file) const {
+    std::vector<TASCommand> parsed;
     std::istringstream command_line(file);
     std::string line;
     int frame_no = 0;
     while (std::getline(command_line, line, '\n')) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
         if (line.empty()) {
             continue;
         }
@@ -111,7 +226,7 @@ void Tas::LoadTasFile(size_t player_index, size_t file_index) {
         try {
             const auto num_frames = std::stoi(seg_list[0]);
             while (frame_no < num_frames) {
-                commands[player_index].emplace_back();
+                parsed.emplace_back();
                 frame_no++;
             }
         } catch (const std::invalid_argument&) {
@@ -125,10 +240,10 @@ void Tas::LoadTasFile(size_t player_index, size_t file_index) {
             .l_axis = ReadCommandAxis(seg_list[2]),
             .r_axis = ReadCommandAxis(seg_list[3]),
         };
-        commands[player_index].push_back(command);
+        parsed.push_back(command);
         frame_no++;
     }
-    LOG_INFO(Input, "TAS file loaded! {} frames", frame_no);
+    return parsed;
 }
 
 void Tas::WriteTasFile(std::u8string_view file_name) {
@@ -151,6 +266,7 @@ void Tas::WriteTasFile(std::u8string_view file_name) {
 }
 
 void Tas::RecordInput(u64 buttons, TasAnalog left_axis, TasAnalog right_axis) {
+    std::scoped_lock lock{last_input_mutex};
     last_input = {
         .buttons = buttons,
         .l_axis = left_axis,
@@ -161,6 +277,15 @@ void Tas::RecordInput(u64 buttons, TasAnalog left_axis, TasAnalog right_axis) {
 std::tuple<TasState, size_t, std::array<size_t, PLAYER_NUMBER>> Tas::GetStatus() const {
     TasState state;
     std::array<size_t, PLAYER_NUMBER> lengths{0};
+    if (harness_record) {
+        lengths[0] = current_command;
+        return {TasState::Recording, current_command, lengths};
+    }
+    if (harness_play) {
+        lengths[0] = harness_script.size();
+        return {harness_play_done ? TasState::Stopped : TasState::Running, current_command,
+                lengths};
+    }
     if (is_recording) {
         lengths[0] = record_commands.size();
         return {TasState::Recording, record_commands.size(), lengths};
@@ -180,6 +305,9 @@ std::tuple<TasState, size_t, std::array<size_t, PLAYER_NUMBER>> Tas::GetStatus()
 }
 
 void Tas::UpdateThread() {
+    if (harness_record || harness_play) {
+        return; // Stepped by OnGuestPresent
+    }
     if (!Settings::values.tas_enable) {
         if (is_running) {
             Stop();
@@ -299,7 +427,7 @@ void Tas::SetTasAxis(const PadIdentifier& identifier, TasAxis axis, f32 value) {
 }
 
 void Tas::StartStop() {
-    if (!Settings::values.tas_enable) {
+    if (!Settings::values.tas_enable || harness_record || harness_play) {
         return;
     }
     if (is_running) {
@@ -314,7 +442,7 @@ void Tas::Stop() {
 }
 
 void Tas::Reset() {
-    if (!Settings::values.tas_enable) {
+    if (!Settings::values.tas_enable || harness_record || harness_play) {
         return;
     }
     needs_reset = true;
@@ -323,6 +451,9 @@ void Tas::Reset() {
 bool Tas::Record() {
     if (!Settings::values.tas_enable) {
         return true;
+    }
+    if (harness_record || harness_play) {
+        return harness_record;
     }
     is_recording = !is_recording;
     return is_recording;

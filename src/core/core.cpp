@@ -88,6 +88,7 @@
 #include "core/tools/renderdoc.h"
 #include "hid_core/hid_core.h"
 #include "launch_timestamp_cache.h"
+#include "common/guest_present_hook.h"
 #include "network/network.h"
 #include "video_core/host1x/host1x.h"
 #include "video_core/nx2_debug_control.h"
@@ -108,6 +109,7 @@ void RecordGuestPresent() {
                                .count();
     g_nx2_present_times_ns[present % g_nx2_present_times_ns.size()].store(
         present_ns, std::memory_order_relaxed);
+    Common::GuestPresentHook::Notify(present);
 }
 
 FileSys::VirtualFile GetGameFileFromPath(const FileSys::VirtualFilesystem& vfs,

@@ -537,6 +537,12 @@ private:
 
     void RecordBinding(const PreparedBinding& binding, const DescriptorUpdateEntry* descriptor_data);
 
+    /// Whether the build fast-linked the pipeline from libraries (valid once built)
+    [[nodiscard]] bool IsFastLinked() const noexcept {
+        return static_cast<bool>(linked_libraries[0]) || static_cast<bool>(linked_libraries[1]) ||
+               static_cast<bool>(linked_libraries[2]) || static_cast<bool>(linked_libraries[3]);
+    }
+
     /// whole_only (EDEN_NX2_FAST_LINK_REPLACE): builds the whole pipeline into replaced_pipeline,
     /// through the pipeline binaries, instead of `pipeline`
     void MakePipeline(VkRenderPass render_pass, Common::ThreadWorker* fragment_workers,
