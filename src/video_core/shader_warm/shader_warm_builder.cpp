@@ -191,8 +191,8 @@ struct Job {
 
 /// EDEN_NX2_COMPUTE_SPIRV_LOG=<file>: <file>.ctl gets one line per converted compute program with
 /// its shader hash and the words of its control section from byte 80.
-/// EDEN_NX2_COMPUTE_CODE_DUMP=<hash>,...: those programs' game-file code and control section go
-/// to <file>.<hash>.code and <file>.<hash>.control.
+/// EDEN_NX2_COMPUTE_CODE_DUMP=<hash>,... (or * for all): those programs' game-file code and
+/// control section go to <file>.<hash>.code and <file>.<hash>.control.
 void LogComputeControl(u64 shader_hash, std::span<const u8> control, std::span<const u8> code) {
     const char* const log_path = std::getenv("EDEN_NX2_COMPUTE_SPIRV_LOG");
     static std::FILE* const file = [log_path] {
@@ -204,8 +204,9 @@ void LogComputeControl(u64 shader_hash, std::span<const u8> control, std::span<c
         return;
     }
     if (const char* const dump = std::getenv("EDEN_NX2_COMPUTE_CODE_DUMP");
-        dump != nullptr && std::string_view{dump}.find(fmt::format("{:016x}", shader_hash)) !=
-                               std::string_view::npos) {
+        dump != nullptr && (std::string_view{dump} == "*" ||
+                            std::string_view{dump}.find(fmt::format("{:016x}", shader_hash)) !=
+                                std::string_view::npos)) {
         const auto write = [&](const char* suffix, std::span<const u8> bytes) {
             std::ofstream out(fmt::format("{}.{:016x}.{}", log_path, shader_hash, suffix),
                               std::ios::binary);
