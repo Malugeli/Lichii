@@ -108,10 +108,23 @@ public:
     [[nodiscard]] bool CanUnlend() const noexcept {
         return unlend_ok && IsBuilt() && IsBound();
     }
+    struct HandleCbufRange {
+        u32 cbuf_index;
+        u32 offset;
+        u32 size;
+    };
     /// The constant buffers the back reads handles and storage buffer descriptors from (all of
     /// them where a handle is computed at dispatch time).
     [[nodiscard]] u32 HandleConstBuffers() const noexcept {
         return handle_cbufs;
+    }
+    /// Constant buffers that need a full-buffer owed-word check (dynamic handle programs).
+    [[nodiscard]] u32 DynamicHandleConstBuffers() const noexcept {
+        return dynamic_handle_cbufs;
+    }
+    /// Fixed constant-buffer byte ranges read by ConfigureBack (SSBO descriptors & direct handles).
+    [[nodiscard]] std::span<const HandleCbufRange> HandleConstBufferRanges() const noexcept {
+        return handle_cbuf_ranges;
     }
     /// The back: the buffer bindings and the handle values.
     void ConfigureBack(Tegra::Engines::KeplerCompute& kepler_compute,
@@ -131,6 +144,10 @@ public:
 
     [[nodiscard]] u64 ShaderHash() const noexcept {
         return shader_hash;
+    }
+
+    [[nodiscard]] const Shader::Info& ShaderInfo() const noexcept {
+        return info;
     }
 
     /// Whether the driver build has finished (or failed: then IsBound is false), so KeptSpirv() is
@@ -209,6 +226,8 @@ private:
     u32 num_descriptor_entries{};
     bool unlend_ok{};
     u32 handle_cbufs{};
+    u32 dynamic_handle_cbufs{};
+    boost::container::small_vector<HandleCbufRange, 16> handle_cbuf_ranges;
     boost::container::small_vector<VideoCommon::ImageViewId, 8> written_images;
     bool wait_logged{};
     std::vector<SampledImage> sampled_images;

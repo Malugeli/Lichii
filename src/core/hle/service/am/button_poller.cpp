@@ -17,8 +17,6 @@ namespace Service::AM {
 
 namespace {
 
-std::atomic_bool g_home_taken_by_frontend{false};
-
 ButtonPressDuration ClassifyPressDuration(std::chrono::steady_clock::time_point start) {
     using namespace std::chrono_literals;
 
@@ -36,14 +34,6 @@ ButtonPressDuration ClassifyPressDuration(std::chrono::steady_clock::time_point 
 }
 
 } // namespace
-
-void SetHomeButtonTakenByFrontend(bool taken) {
-    g_home_taken_by_frontend.store(taken, std::memory_order_relaxed);
-}
-
-bool IsHomeButtonTakenByFrontend() {
-    return g_home_taken_by_frontend.load(std::memory_order_relaxed);
-}
 
 ButtonPoller::ButtonPoller(Core::System& system, WindowSystem& window_system) {
     // TODO: am reads this from the home button state in hid, which is controller-agnostic.
@@ -68,16 +58,8 @@ ButtonPoller::~ButtonPoller() {
 }
 
 void ButtonPoller::OnButtonStateChanged(WindowSystem& window_system) {
-    auto const home_taken = IsHomeButtonTakenByFrontend();
-    if (home_taken) {
-        // A press that began before the frontend took the button is dropped, not released to
-        // the console.
-        m_home_button_press_start = std::nullopt;
-        m_home_button_long_sent = false;
-    }
-    auto const home_button = !home_taken
-        && (m_handheld->GetHomeButtons().home.Value()
-            || m_player1->GetHomeButtons().home.Value());
+    auto const home_button = m_handheld->GetHomeButtons().home.Value()
+        || m_player1->GetHomeButtons().home.Value();
     auto const capture_button = m_handheld->GetCaptureButtons().capture.Value()
         || m_player1->GetCaptureButtons().capture.Value();
 

@@ -44,14 +44,6 @@ inline constexpr u32 AutomaticGameIconSize = 513;
 
 bool IsDarkTheme();
 
-/// The Basic home screen keeps the old window: the system title bar and a classic theme in place of
-/// the Lichii one. Decided once when Lichii starts, from the saved home screen.
-void SetClassicWindow(bool classic);
-bool ClassicWindow();
-// How the game list shows games: as the list in the old window, whatever Spotlight saved for
-// itself.
-Settings::GameListMode EffectiveGameListMode();
-
 struct ContextualShortcut {
     std::string keyseq;
     std::string controller_keyseq;
@@ -122,65 +114,6 @@ struct Values {
 
     Setting<bool> first_start{linkage, true, "firstStart", Category::Ui};
     Setting<u32> last_seen_release{linkage, 0, "last_seen_release", Category::Ui};
-    // The Basic and Channel home screens, and the per-release chooser, are opt-in. While this is
-    // off the main window always shows Spotlight, whatever launcher_style holds.
-    Setting<bool> alternate_home_screens{linkage, false, "alternate_home_screens", Category::Ui};
-    // Which home screen the main window shows: Spotlight (newest grid), Classic or Channel.
-    Setting<Settings::LauncherStyle> launcher_style{linkage, Settings::LauncherStyle::Spotlight,
-                                                    "launcher_style", Category::Ui};
-    // The release the style chooser last appeared in; 0xFFFFFFFF until it was ever shown.
-    Setting<u32> launcher_style_asked_release{linkage, 0xFFFFFFFFu,
-                                              "launcher_style_asked_release", Category::Ui};
-    // Channel: holding Minus and Plus for a second opens the pause menu, like the logo button.
-    Setting<bool> pause_menu_chord{linkage, true, "pause_menu_chord", Category::Ui};
-    // Channel: the tip about Steam and Game Bar taking the logo button was shown.
-    Setting<bool> guide_button_tip_shown{linkage, false, "guide_button_tip_shown", Category::Ui};
-    // Channel: games ordered by when they were last played; off orders them by name. The game in
-    // play always comes first either way.
-    Setting<bool> channel_auto_order{linkage, true, "channel_auto_order", Category::Ui};
-    // Channel: click and hover sounds on the home screen and its pages.
-    Setting<bool> channel_sounds{linkage, true, "channel_sounds", Category::Ui};
-    // Channel: pages and menus fade and slide; off shows them at once.
-    Setting<bool> channel_animations{linkage, true, "channel_animations", Category::Ui};
-    // Channel: the logo shakes and opens into the home screen when Lichii starts.
-    Setting<bool> channel_intro{linkage, true, "channel_intro", Category::Ui};
-    // Channel: soft background music on the home screen.
-    Setting<bool> channel_music{linkage, true, "channel_music", Category::Ui};
-    // Channel: loudness of the menu music, 0 to 100 (50 is the original level).
-    Setting<int> channel_music_volume{linkage, 50, "channel_music_volume", Category::Ui};
-    // Channel: a game's own music file plays while its tile is selected.
-    Setting<bool> channel_game_music{linkage, true, "channel_game_music", Category::Ui};
-    // Channel: how strongly the custom background picture shows, 0 to 100 (100 as before).
-    Setting<int> channel_background_opacity{linkage, 100, "channel_background_opacity",
-                                            Category::Ui};
-    // Channel: colours picked for the menu backdrop, the buttons and tiles, and the highlight
-    // (#rrggbb); empty for the theme's own.
-    Setting<std::string> channel_menu_color{linkage, {}, "channel_menu_color", Category::Ui};
-    Setting<std::string> channel_button_color{linkage, {}, "channel_button_color", Category::Ui};
-    Setting<std::string> channel_highlight_color{linkage, {}, "channel_highlight_color",
-                                                 Category::Ui};
-    // Channel: the player's birthday as "MM-dd", empty for none; on that day the home says
-    // Happy birthday!
-    Setting<std::string> channel_birthday{linkage, {}, "channel_birthday", Category::Ui};
-    // Channel: player 1's bindings as the home last set them itself, and a keyboard player 1's
-    // own keys while a pad it gave them stands in for them, one per line; empty for none. Kept
-    // across restarts so an unplugged pad still gives the keys back.
-    Setting<std::string> channel_auto_bindings{linkage, {}, "channel_auto_bindings", Category::Ui};
-    Setting<std::string> channel_keys_before_pad{
-        linkage, {}, "channel_keys_before_pad", Category::Ui};
-    // Channel performance: frames per second for animations, memory for scaled pictures (MB),
-    // moving pictures (GIF art) and the random tile effects.
-    Setting<int> channel_fps{linkage, 60, "channel_fps", Category::Ui};
-    Setting<int> channel_cache_mb{linkage, 128, "channel_cache_mb", Category::Ui};
-    Setting<bool> channel_animated_art{linkage, true, "channel_animated_art", Category::Ui};
-    Setting<bool> channel_effects{linkage, true, "channel_effects", Category::Ui};
-    // Channel: round icons for the buttons below the tiles instead of the glass bar.
-    Setting<bool> channel_bar_icons{linkage, false, "channel_bar_icons", Category::Ui};
-    // Channel grid: columns (1 to 6) and rows (1 to 4) of tiles, 0 to fit the window, and the
-    // tile height as a percentage of its width (40 to 100; 75 as before).
-    Setting<int> channel_grid_columns{linkage, 0, "channel_grid_columns", Category::Ui};
-    Setting<int> channel_grid_rows{linkage, 0, "channel_grid_rows", Category::Ui};
-    Setting<int> channel_tile_height{linkage, 75, "channel_tile_height", Category::Ui};
     Setting<bool> show_low_ram_warning{linkage, true, "show_low_ram_warning", Category::Ui};
     Setting<bool> pause_when_in_background{linkage,
                                            false,

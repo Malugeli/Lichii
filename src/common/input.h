@@ -9,7 +9,6 @@
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <string>
 #include "common/container/unordered_map.h"
 #include <utility>
@@ -339,14 +338,6 @@ public:
 
     // Force input device to update data regardless of the current state
     virtual void ForceUpdate() {}
-
-    // The button this device reads, as its input engine holds it now. Unlike ForceUpdate, it
-    // neither calls the callback nor changes what the device last delivered, so it may be called
-    // from any thread while the engine delivers input. Empty for a device that doesn't read a
-    // button.
-    virtual std::optional<ButtonStatus> ReadButton() const {
-        return std::nullopt;
-    }
 
     // Sets the function to be triggered when input changes. The device may already be delivering
     // input from another thread (an input engine's polling thread) when this is called.

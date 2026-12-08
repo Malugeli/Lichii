@@ -16,7 +16,6 @@
 #include "lichii/spotlight/nextendo_live.h"
 #include "lichii/spotlight/theme.h"
 #include "qt_common/game_list/game_list_p.h"
-#include "qt_common/config/uisettings.h"
 #include "qt_common/game_list/model.h"
 
 namespace {
@@ -69,13 +68,7 @@ public:
         const bool favorite =
             name_column && is_game && UISettings::values.favorited_ids.contains(id);
         painter->setFont(name_column ? Font(14, 600) : Font(13));
-        // The Basic window's classic look keeps the style's own text colours.
-        const QColor native_text = option.palette.color(
-            option.state & QStyle::State_Selected ? QPalette::HighlightedText : QPalette::Text);
-        const bool classic = UISettings::ClassicWindow();
-        painter->setPen(classic       ? native_text
-                        : name_column ? Color::Text()
-                                      : Color::TextSecondary());
+        painter->setPen(name_column ? Color::Text() : Color::TextSecondary());
         QRect primary = rect;
         if (lines.size() > 1) {
             primary.setBottom(rect.center().y() + 1);
@@ -108,7 +101,7 @@ public:
                               : online.isEmpty() ? rect.right()
                                                  : rect.right() - online.width() - 10;
             painter->setFont(Font(12));
-            painter->setPen(classic ? native_text : Color::TextMuted());
+            painter->setPen(Color::TextMuted());
             painter->drawText(rect, Qt::AlignLeft | Qt::AlignTop,
                               painter->fontMetrics().elidedText(lines.value(1).trimmed(),
                                                                 Qt::ElideRight,
@@ -183,10 +176,6 @@ protected:
 
     void paintSection(QPainter* painter, const QRect& rect, int section) const override {
         using namespace Spotlight;
-        if (UISettings::ClassicWindow()) {
-            QHeaderView::paintSection(painter, rect, section);
-            return;
-        }
         painter->save();
         painter->setPen(Color::Divider());
         painter->drawLine(rect.bottomLeft(), rect.bottomRight());
@@ -210,46 +199,11 @@ protected:
     }
 };
 
-// The old list's rows (Basic): the style draws them. Folder pictures take the folder icons'
-// size. Game pictures take View > Artwork size: Automatic lines them up with the folders, and
-// None leaves them out.
-class ClassicRowDelegate final : public QStyledItemDelegate {
-public:
-    using QStyledItemDelegate::QStyledItemDelegate;
-
-protected:
-    void initStyleOption(QStyleOptionViewItem* option, const QModelIndex& index) const override {
-        QStyledItemDelegate::initStyleOption(option, index);
-        if ((option->features & QStyleOptionViewItem::HasDecoration) == 0) {
-            return;
-        }
-        const int folder = static_cast<int>(UISettings::values.folder_icon_size.GetValue());
-        int size = folder;
-        if (index.data(GameListItem::TypeRole).toInt() ==
-            static_cast<int>(GameListItemType::Game)) {
-            const u32 setting = UISettings::CurrentGameIconSize().GetValue();
-            size =
-                setting == UISettings::AutomaticGameIconSize ? folder : static_cast<int>(setting);
-        }
-        if (size <= 0) {
-            option->features &= ~QStyleOptionViewItem::HasDecoration;
-            option->icon = {};
-            return;
-        }
-        option->decorationSize = QSize(size, size);
-    }
-};
-
 } // namespace
 
 GameTree::GameTree(QWidget* parent) : QTreeView(parent) {
-    // The Basic home screen's old window keeps the old list: the style's own header and rows,
-    // alternating colours, and game folders that open and close.
-    const bool classic = UISettings::ClassicWindow();
-    if (!classic) {
-        setHeader(new LibraryTreeHeader(this));
-        setItemDelegate(new LibraryRowDelegate(this));
-    }
+    setHeader(new LibraryTreeHeader(this));
+    setItemDelegate(new LibraryRowDelegate(this));
     setSelectionMode(QAbstractItemView::SingleSelection);
     setSelectionBehavior(QAbstractItemView::SelectRows);
     setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
@@ -279,30 +233,6 @@ GameTree::GameTree(QWidget* parent) : QTreeView(parent) {
         add(GameListModel::COLUMN_PLAY_TIME, UISettings::values.show_play_time);
         menu.exec(header()->mapToGlobal(point));
     });
-    if (classic) {
-        setItemDelegate(new ClassicRowDelegate(this));
-        setAlternatingRowColors(true);
-        setAttribute(Qt::WA_AcceptTouchEvents, true);
-        setStyleSheet(QStringLiteral("QTreeView{ border: none; }"));
-        const auto remember = [](const QModelIndex& item, bool expanded) {
-            const auto type = item.data(GameListItem::TypeRole).value<GameListItemType>();
-            if (type == GameListItemType::Favorites) {
-                UISettings::values.favorites_expanded = expanded;
-            } else if (type == GameListItemType::CustomDir || type == GameListItemType::SdmcDir ||
-                       type == GameListItemType::UserNandDir ||
-                       type == GameListItemType::SysNandDir) {
-                const int dir = item.data(GameListDir::GameDirRole).toInt();
-                if (dir >= 0 && dir < UISettings::values.game_dirs.size()) {
-                    UISettings::values.game_dirs[dir].expanded = expanded;
-                }
-            }
-        };
-        connect(this, &QTreeView::expanded, this,
-                [remember](const QModelIndex& item) { remember(item, true); });
-        connect(this, &QTreeView::collapsed, this,
-                [remember](const QModelIndex& item) { remember(item, false); });
-        return;
-    }
     setObjectName(QStringLiteral("spotlightTree"));
     setRootIsDecorated(false);
     setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
@@ -313,10 +243,6 @@ GameTree::GameTree(QWidget* parent) : QTreeView(parent) {
 void GameTree::drawRow(QPainter* painter, const QStyleOptionViewItem& option,
                        const QModelIndex& index) const {
     using namespace Spotlight;
-    if (UISettings::ClassicWindow()) {
-        QTreeView::drawRow(painter, option, index);
-        return;
-    }
     const bool selected = selectionModel()->isSelected(index);
     const bool focus = hasFocus() && index == currentIndex().siblingAtColumn(0);
     const bool hover = option.state & QStyle::State_MouseOver;
@@ -341,12 +267,6 @@ void GameTree::SetModel(QAbstractItemModel* model) {
 }
 
 void GameTree::UpdateIconSize() {
-    if (UISettings::ClassicWindow()) {
-        // The old rows read the size as they are drawn (ClassicRowDelegate): lay them out again.
-        scheduleDelayedItemsLayout();
-        viewport()->update();
-        return;
-    }
     const auto setting = UISettings::values.game_icon_size.GetValue();
     const int width = viewport()->width();
     const int preferred =
@@ -360,10 +280,7 @@ void GameTree::UpdateIconSize() {
 
 void GameTree::resizeEvent(QResizeEvent* event) {
     QTreeView::resizeEvent(event);
-    // The old rows' sizes don't depend on the width.
-    if (!UISettings::ClassicWindow()) {
-        UpdateIconSize();
-    }
+    UpdateIconSize();
 }
 
 void GameTree::SaveInterfaceLayout() {
@@ -372,14 +289,10 @@ void GameTree::SaveInterfaceLayout() {
 
 void GameTree::LoadInterfaceLayout() {
     if (!header()->restoreState(UISettings::values.gamelist_header_state)) {
-        header()->resizeSection(GameListModel::COLUMN_NAME,
-                                UISettings::ClassicWindow() ? 840 : 540);
+        header()->resizeSection(GameListModel::COLUMN_NAME, 540);
         header()->setSortIndicator(-1, Qt::AscendingOrder);
     }
-    // Basic's name column is resized by hand, also when a Spotlight session saved it stretched.
-    header()->setSectionResizeMode(GameListModel::COLUMN_NAME, UISettings::ClassicWindow()
-                                                                   ? QHeaderView::Interactive
-                                                                   : QHeaderView::Stretch);
+    header()->setSectionResizeMode(GameListModel::COLUMN_NAME, QHeaderView::Stretch);
 }
 
 void GameTree::UpdateColumnVisibility() {

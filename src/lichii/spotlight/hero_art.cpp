@@ -6,7 +6,6 @@
 #include <fmt/format.h>
 #include <QApplication>
 #include <QFile>
-#include <QFileInfo>
 #include <QFutureWatcher>
 #include <QLinearGradient>
 #include <QPainter>
@@ -157,22 +156,6 @@ HeroArt::~HeroArt() {
     pool.waitForDone();
 }
 
-QImage HeroArt::Saved(u64 program_id) {
-    if (program_id == 0) {
-        return {};
-    }
-    for (const std::string_view extension : {"custom.jpg", "jpg"}) {
-        if (QImage image(ArtPath(program_id, extension)); !image.isNull()) {
-            return image;
-        }
-    }
-    return {};
-}
-
-QString HeroArt::Folder() {
-    return QFileInfo(ArtPath(0, "jpg")).absolutePath();
-}
-
 QImage HeroArt::Image(u64 program_id) const {
     const QImage* image = images.object(program_id);
     return image ? *image : QImage{};
@@ -238,21 +221,12 @@ void HeroArt::Reset(u64 program_id, const QString& title) {
     LookUpAgain(program_id, title);
 }
 
-void HeroArt::RemoveCustom(u64 program_id, const QString& title) {
-    RemoveArt(program_id, {"custom.jpg"});
-    // The match stays, and so does the art downloaded for it: it shows in place of the user's.
-    LookUpAgain(program_id, title, false);
-}
-
-void HeroArt::LookUpAgain(u64 program_id, const QString& title, bool match_changed) {
+void HeroArt::LookUpAgain(u64 program_id, const QString& title) {
     images.remove(program_id);
     without_art.remove(program_id);
     if (pending.contains(program_id)) {
         // The lookup under way started from the old files; Finish drops its result and asks again.
         redo.insert(program_id);
-        if (match_changed) {
-            redo_match.insert(program_id);
-        }
         requested.insert(program_id);
         return;
     }
@@ -373,9 +347,7 @@ void HeroArt::Finish(const Lookup& lookup, const QImage& image, const QStringLis
     const u64 id = lookup.program_id;
     pending.remove(id);
     if (redo.remove(id)) {
-        if (redo_match.remove(id)) {
-            RemoveArt(id, {"jpg", "none"});
-        }
+        RemoveArt(id, {"jpg", "none"});
         emit Ready(id);
         Request(id, lookup.title);
         StartNext();

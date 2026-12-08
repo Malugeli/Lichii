@@ -53,13 +53,6 @@ public:
     void SetChosenGame(u64 program_id, const QString& title, int game_id);
     // Drops the user's banner and chosen game, and looks the banner up again.
     void Reset(u64 program_id, const QString& title);
-    // Drops the user's banner only: the chosen game stays, and the banner found for it is shown.
-    void RemoveCustom(u64 program_id, const QString& title);
-    // The game's banner read from disk, chosen as the lookup chooses it: the user's own, else the
-    // one found online. Null if neither can be read. For a picture of a game not looked up yet.
-    static QImage Saved(u64 program_id);
-    // The folder the banners are kept in.
-    static QString Folder();
 
     // Draws art sharp into bounds: wide art covers them, narrower art fills their height on the
     // right and fades out to the left.
@@ -88,8 +81,7 @@ private:
     void SearchIiDB(const Lookup& lookup, QStringList searched, bool failed);
     void Finish(const Lookup& lookup, const QImage& image, const QStringList& searched,
                 bool failed, bool keep_asking = false);
-    // `match_changed`: a lookup under way may have found art for the old match, which goes too.
-    void LookUpAgain(u64 program_id, const QString& title, bool match_changed = true);
+    void LookUpAgain(u64 program_id, const QString& title);
 
     QCache<u64, QImage> images;
     QSet<u64> pending;
@@ -97,7 +89,6 @@ private:
     // Games shown while their lookup was pending, and games whose files changed during one.
     QSet<u64> requested;
     QSet<u64> redo;
-    QSet<u64> redo_match; // Of `redo`, those whose match changed (LookUpAgain).
     QSet<u64> prefetched;
     QList<Lookup> queue;
     bool running = false;

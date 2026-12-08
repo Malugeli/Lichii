@@ -12,7 +12,6 @@
 #include <system_error>
 #include <vector>
 #include <QApplication>
-#include <QProcess>
 
 #include "common/fs/fs_paths.h"
 #include "common/fs/path_util.h"
@@ -27,9 +26,6 @@
 #ifdef __unix__
 #include "qt_common/gui_settings.h"
 #endif
-#ifdef __linux__
-#include "frontend_common/update_installer.h"
-#endif
 
 #ifndef _WIN32
 #include <sys/resource.h>
@@ -41,7 +37,6 @@
 #include <cstring>
 #endif
 
-#include "lichii/channel/restart_args.h"
 #include "lichii/spotlight/startup_prompt.h"
 #include "lichii/spotlight/theme.h"
 #include "main_window.h"
@@ -114,8 +109,6 @@ void EndOnX11ConnectionLoss(QtMsgType type, const QMessageLogContext& context,
 
 #ifdef _WIN32
 #include <windows.h>
-
-#include <shellapi.h> // After windows.h, which it needs.
 #include "common/string_util.h"
 #endif
 
@@ -160,27 +153,6 @@ static std::vector<char*> WithoutQtArguments(int argc, char* argv[]) {
         args.push_back(argv[i]);
     }
     args.push_back(nullptr);
-    return args;
-}
-
-/// The arguments this instance was started with, without the program, as given: read before
-/// QApplication takes its own options out of argv. A restart passes them on (RestartArguments).
-static std::vector<std::string> StartArguments(int argc, char* argv[]) {
-    std::vector<std::string> args;
-#ifdef _WIN32
-    // argv is in the ANSI code page: the wide command line keeps every character of a path.
-    int count = 0;
-    if (LPWSTR* wide = CommandLineToArgvW(GetCommandLineW(), &count); wide != nullptr) {
-        for (int i = 1; i < count; ++i) {
-            args.push_back(Common::UTF16ToUTF8(std::wstring_view{wide[i]}));
-        }
-        LocalFree(wide);
-        return args;
-    }
-#endif
-    for (int i = 1; i < argc; ++i) {
-        args.push_back(QString::fromLocal8Bit(argv[i]).toStdString());
-    }
     return args;
 }
 
@@ -372,7 +344,6 @@ int main(int argc, char* argv[]) {
     // ends through exit() as it did before this handler.
     g_previous_qt_message_handler = qInstallMessageHandler(EndOnX11ConnectionLoss);
 #endif
-    const std::vector<std::string> start_arguments = StartArguments(argc, argv);
     QApplication app(argc, argv);
 
 #ifdef _WIN32
@@ -396,61 +367,11 @@ int main(int argc, char* argv[]) {
     setlocale(LC_ALL, "C");
 
     try {
-        int result = 0;
-        {
-            MainWindow main_window{has_broken_vulkan};
-            main_window.show();
-            app.connect(&app, &QGuiApplication::applicationStateChanged, &main_window,
-                        &MainWindow::OnAppFocusStateChanged);
-            result = app.exec();
-        }
-        if (MainWindow::restart_requested) {
-            // Started only now that this one has shut down, so the two never share the user folder.
-            // With this one's options (the Qt platform, the configuration), not a game named at
-            // the first start: that isn't started again.
-            QProcess next;
-            next.setProgram(QCoreApplication::applicationFilePath());
-            QStringList arguments;
-            for (const std::string& argument : Channel::RestartArguments(start_arguments)) {
-                arguments.push_back(QString::fromStdString(argument));
-            }
-            next.setArguments(arguments);
-#ifdef __linux__
-            // In an AppImage this executable is in its mount, which goes with this process: the
-            // AppImage starts again, without what its runtime set for this one (as the updater).
-            if (const QString appimage = qEnvironmentVariable("APPIMAGE"); !appimage.isEmpty()) {
-                auto environment = QProcessEnvironment::systemEnvironment();
-                const QString app_dir = environment.value(QStringLiteral("APPDIR"));
-                if (!app_dir.isEmpty()) {
-                    for (const auto& key : environment.keys()) {
-                        const QString value = environment.value(key);
-                        if (!value.contains(app_dir)) {
-                            continue;
-                        }
-                        const auto stripped = UpdateInstaller::StripPathListEntries(
-                            value.toStdString(), app_dir.toStdString());
-                        if (stripped.empty()) {
-                            environment.remove(key);
-                        } else {
-                            environment.insert(key, QString::fromStdString(stripped));
-                        }
-                    }
-                }
-                for (const char* key : {"APPDIR", "APPIMAGE", "ARGV0", "OWD"}) {
-                    environment.remove(QString::fromLatin1(key));
-                }
-                next.setProgram(appimage);
-                next.setProcessEnvironment(environment);
-            }
-#endif
-            if (!next.startDetached()) {
-                Spotlight::StartupPrompt::Notify(
-                    nullptr, Spotlight::StartupPrompt::Tone::Error,
-                    QObject::tr("Lichii could not restart"),
-                    QObject::tr("Open Lichii again to use the new home screen."));
-            }
-        }
-        return result;
+        MainWindow main_window{has_broken_vulkan};
+        main_window.show();
+        app.connect(&app, &QGuiApplication::applicationStateChanged, &main_window,
+                    &MainWindow::OnAppFocusStateChanged);
+        return app.exec();
     } catch (const std::exception& exception) {
         Spotlight::StartupPrompt::Notify(nullptr, Spotlight::StartupPrompt::Tone::Error,
                                          QObject::tr("Lichii startup stopped"),

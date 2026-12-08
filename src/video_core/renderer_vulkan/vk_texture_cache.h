@@ -12,6 +12,8 @@
 #include <optional>
 #include <span>
 
+#include "common/settings.h"
+#include "video_core/ocarina_upscale.h"
 #include "video_core/texture_cache/texture_cache_base.h"
 
 #include "shader_recompiler/shader_info.h"
@@ -119,6 +121,16 @@ public:
     bool PrepareDepthImageRetirement(bool under_pressure);
     void RetireDepthImage(Image& image);
     vk::Image AcquireDepthImage(const VideoCommon::ImageInfo& info);
+
+    bool TransientImageReuseEnabled() const;
+    u64 TransientImagePoolBytes() const noexcept;
+    bool PrepareTransientImageRetirement(bool hard_pressure, bool soft_pressure,
+                                         u64 headroom_bytes = 0);
+    bool ReclaimTransientImages() noexcept;
+    void RetireTransientImages(Image& image);
+    vk::Image AcquireTransientImage(const VideoCommon::TransientImageReuseKey& key);
+    /// Cached per-VkFormat optimal tiling bits: bit 0 = depth compare, bit 1 = minmax filter.
+    [[nodiscard]] u8 GetFormatViewCaps(VkFormat vk_format);
 
     void FlushDeferredClear();
 
@@ -241,6 +253,13 @@ public:
 
     void TransitionImageLayout(Image& image);
 
+    /// Whether `image` can be zero-initialized directly on the GPU via ClearColorImage /
+    /// ClearDepthStencilImage instead of staging and uploading zeros from the CPU.
+    [[nodiscard]] bool CanClearZeroImage(const Image& image) const noexcept;
+
+    /// Clears every subresource of `image` to zero on the GPU and leaves it in GENERAL layout.
+    void ClearZeroImage(Image& image);
+
     /// An image from the image pool whose first use defines none of it (an upload skipped or
     /// deferred) is given zeros instead of its previous user's contents: cleared on the GPU, or,
     /// for a BCn format, zero blocks uploaded if `may_allocate`. Left with only its layout, like
@@ -349,6 +368,7 @@ public:
         VkExtent2D extent{};
     } temporal_history;
 
+    std::optional<DepthStencilPackPass> depth_stencil_pack_pass;
     std::optional<ASTCDecoderPass> astc_decoder_pass;
     std::optional<BcEncoderPass> bc_encoder_pass;
     std::optional<AstcBcPass> astc_bc_pass;
@@ -358,7 +378,7 @@ public:
                             std::span<const VideoCommon::SwizzleParameters> swizzles);
     void NoteAstcTranscode(bool fused, u64 output_bytes, u64 rgba8_bytes, bool chunked);
 
-    /// Temporary decode images, reusable once the GPU is past `tick`.
+    /// Temporary decode images, reusable once the GPU is past `tick` (or in flight via barrier).
     struct PendingTranscode {
         u64 tick;
         vk::Image image;
@@ -434,10 +454,24 @@ public:
         bool used_this_frame{};
     };
     std::vector<ColorFeedbackSnapshot> color_feedback_snapshots;
+    mutable std::mutex transient_pool_mutex;
     std::optional<VideoCommon::DepthImageReusePool<vk::Image>> depth_image_pool;
     /// TickFrame has logged that the image pool could not be made.
     bool image_pool_absence_logged{};
     u64 depth_image_pool_frames{};
+    std::optional<VideoCommon::TransientImageReusePool<vk::Image>> transient_image_pool;
+    u64 transient_image_pool_frames{};
+    u64 transient_pool_normal_bytes{u64{192} << 20};
+    size_t transient_pool_normal_images{192};
+    u64 transient_pool_normal_age{60};
+    u64 transient_pool_configured_bytes{};
+    size_t transient_pool_configured_images{};
+    u64 transient_pool_configured_age{};
+    bool transient_image_reuse_allowed{};
+    bool transient_image_reuse_checked{};
+    bool transient_image_commit_low{};
+    bool transient_pool_soft_capped{};
+    ::Common::unordered_map<VkFormat, u8> format_view_caps;
 };
 
 class Framebuffer {
@@ -614,6 +648,7 @@ public:
     Image& operator=(Image&&) = default;
 
     void RecycleDepthImage(VideoCommon::DepthImageReusePool<vk::Image>& pool);
+    void RecycleTransientImages(VideoCommon::TransientImageReusePool<vk::Image>& pool);
 
     u32 HostMipLevels() const noexcept;
 
@@ -647,6 +682,8 @@ public:
 
     void DownloadMemory(const StagingBufferRef& map,
                         std::span<const VideoCommon::BufferImageCopy> copies);
+
+    [[nodiscard]] bool CanPackDepthStencil() const;
 
     void AllocateComputeUnswizzleImage();
 
@@ -726,6 +763,8 @@ public:
     friend class BlockLinearUnswizzle3DPass;
 
 private:
+    [[nodiscard]] VkFormat PackedDepthStencilHostFormat() const;
+
     bool BlitScaleHelper(bool scale_up);
 
     bool NeedsScaleHelper() const;
@@ -825,6 +864,8 @@ private:
     bool pool_allowed = false;
     vk::Image original_image;
     vk::Image scaled_image;
+    VideoCommon::TransientImageReuseKey original_reuse_key{};
+    VideoCommon::TransientImageReuseKey scaled_reuse_key{};
 
     vk::Buffer compute_unswizzle_buffer;
     VkDeviceSize compute_unswizzle_buffer_size = 0;
@@ -877,7 +918,14 @@ public:
     [[nodiscard]] bool IsRescaled() const noexcept;
 
     [[nodiscard]] VkImageView Handle(Shader::TextureType texture_type) const noexcept {
-        return *image_views[static_cast<size_t>(texture_type)];
+        const size_t idx = static_cast<size_t>(texture_type);
+        if (const VkImageView existing = *image_views[idx]; existing != VK_NULL_HANDLE) {
+            return existing;
+        }
+        if ((allowed_view_types_mask & (1u << idx)) == 0) {
+            return VK_NULL_HANDLE;
+        }
+        return CreateLazyView(texture_type);
     }
 
     [[nodiscard]] VkImage ImageHandle() const noexcept {
@@ -889,6 +937,12 @@ public:
     }
 
     [[nodiscard]] VkImageView RenderTarget() const noexcept {
+        if (render_target != VK_NULL_HANDLE) {
+            return render_target;
+        }
+        if (rt_texture_type != Shader::NUM_TEXTURE_TYPES) {
+            render_target = Handle(static_cast<Shader::TextureType>(rt_texture_type));
+        }
         return render_target;
     }
 
@@ -916,6 +970,10 @@ public:
         return has_identity_swizzle;
     }
 
+    [[nodiscard]] u8 SamplerVariantMask() const noexcept {
+        return sampler_variant_mask;
+    }
+
     [[nodiscard]] GPUVAddr GpuAddr() const noexcept {
         return gpu_addr;
     }
@@ -936,6 +994,8 @@ private:
     [[nodiscard]] VkImageView TypelessReadView(Shader::TextureType texture_type,
                                                Shader::TexturePixelFormat read_format);
 
+    [[nodiscard]] VkImageView CreateLazyView(Shader::TextureType texture_type) const noexcept;
+
     const Device* device = nullptr;
     const SlotVector<Image>* slot_images = nullptr;
 
@@ -944,7 +1004,7 @@ private:
         vk::Image two_dimensional;
     };
     std::unique_ptr<NullImages> null_images;
-    std::array<vk::ImageView, Shader::NUM_TEXTURE_TYPES> image_views;
+    mutable std::array<vk::ImageView, Shader::NUM_TEXTURE_TYPES> image_views;
     std::optional<StorageViews> storage_views;
     vk::ImageView typeless_storage_view;
     struct ReadFormatView {
@@ -958,16 +1018,29 @@ private:
     vk::ImageView color_view;
     std::optional<VideoCommon::SubresourceRange> compact_view_range;
     VkImage image_handle = VK_NULL_HANDLE;
-    VkImageView render_target = VK_NULL_HANDLE;
+    mutable VkImageView render_target = VK_NULL_HANDLE;
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
     u32 buffer_size = 0;
 
     VkComponentMapping swizzle_mapping{};
+    VkFormat view_vk_format = VK_FORMAT_UNDEFINED;
+    VkImageUsageFlags view_clamped_usage = 0;
+    VkImageSubresourceRange view_subresource_range{};
+    u8 allowed_view_types_mask = 0;
+    u8 rt_texture_type = static_cast<u8>(Shader::NUM_TEXTURE_TYPES);
+    bool view_astc_decode_mode = false;
+    bool is_rescaled_cached = false;
+
+    void InitSamplerVariantMask() noexcept;
 
     bool supports_depth_comparison = false;
     bool requires_border_color_format = false;
     bool supports_minmax_filter = false;
     bool has_identity_swizzle = true;
+    /// Bitmask of properties that can require a non-default Sampler variant:
+    /// 0: !SupportsAnisotropy, 1: IsPixelFormatInteger, 2: !SupportsMinmaxFilter,
+    /// 3: RequiresBorderColorFormat, 4: IsPixelFormatSRGB, 5: !HasIdentitySwizzle.
+    u8 sampler_variant_mask = 0x3Fu;
 };
 
 class ImageAlloc : public VideoCommon::ImageAllocBase {};
@@ -998,10 +1071,29 @@ public:
     explicit Sampler(TextureCacheRuntime&, const Tegra::Texture::TSCEntry&);
 
     [[nodiscard]] VkSampler Handle() const noexcept {
-        return variants.front().binding.handle;
+        return default_handle;
     }
 
-    [[nodiscard]] VkSampler HandleFor(const ImageView& image_view, bool is_depth);
+    [[nodiscard]] VkSampler HandleFor(const ImageView& image_view, bool is_depth) {
+        const u8 low_check =
+            static_cast<u8>(image_view.SamplerVariantMask() | (is_depth ? 0x00u : 0x40u));
+        if ((variant_check_mask & low_check) == 0) {
+            if ((variant_check_mask & 0x80u) == 0) {
+                return default_handle;
+            }
+            const Image* const image = image_view.BackingImage();
+            const bool gpu_written =
+                image != nullptr && True(image->flags & VideoCommon::ImageFlagBits::GpuModified);
+            if (VideoCommon::KeepOcarinaFsrLodBias(Settings::IsDockedMode(), *ocarina_fsr_failed,
+                                                   gpu_written)) {
+                return default_handle;
+            }
+            if (drop_lod_bias_handle != VK_NULL_HANDLE) {
+                return drop_lod_bias_handle;
+            }
+        }
+        return HandleForSlow(image_view, is_depth);
+    }
 
     /// The guest descriptor and the host state built from it, for EDEN_NX2_FRAME_DUMP_SAMPLED.
     [[nodiscard]] const Tegra::Texture::TSCEntry& Descriptor() const noexcept {
@@ -1038,12 +1130,16 @@ private:
 
     static constexpr size_t MAX_VARIANTS = 32;
 
+    [[nodiscard]] VkSampler HandleForSlow(const ImageView& image_view, bool is_depth);
     [[nodiscard]] VariantKey MakeKey(const ImageView& image_view, bool is_depth) const noexcept;
     [[nodiscard]] VkSampler Find(const VariantKey& key) const noexcept;
     VkSampler Emplace(VariantKey key, const SamplerBinding* fallback = nullptr);
 
     CustomBorderColorBudget custom_border_color_budget;
     std::vector<Variant> variants;
+    VkSampler default_handle{VK_NULL_HANDLE};
+    VkSampler drop_lod_bias_handle{VK_NULL_HANDLE};
+    u8 variant_check_mask{0xFFu};
 
     const Device* device_ptr{nullptr};
     const bool* ocarina_fsr_failed{}; ///< TextureCacheRuntime::ocarina_fsr_failed

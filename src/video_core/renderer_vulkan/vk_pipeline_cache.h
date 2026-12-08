@@ -214,6 +214,10 @@ struct ComputePipelineCacheEntry {
     u32 rebuilds{};
     /// Whether a dispatch looked it up yet (kept only with EDEN_NX2_STUTTER_TRACE)
     bool used{};
+    /// Last Nx2ComputeWrites generation/address published for this entry's native shader.
+    u64 write_schema_generation{};
+    u64 write_schema_addr{};
+    u64 write_schema_as{};
     /// A rebuild whose driver compile runs on a worker; this entry's pipeline is used until it is
     /// built (a compile waited on by the dispatch stalled every GPU channel for 2-3 s)
     std::unique_ptr<ComputePipelineCacheEntry> pending_rebuild;
@@ -247,7 +251,7 @@ public:
         return dynamic_features;
     }
 
-    void TickFrame();
+    void TickFrame(bool allow_evict = true);
 
     [[nodiscard]] ComputePipeline* CurrentComputePipeline(u64& native_key);
     /// EDEN_NX2_RENDER_UNLEND_DISPATCH, on the back: CurrentComputePipeline when it is a plain

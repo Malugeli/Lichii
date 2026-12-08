@@ -75,22 +75,6 @@ const Themes themes{{
     {"Light", "lichii_light"},
 }};
 
-namespace {
-bool classic_window = false;
-}
-
-void SetClassicWindow(bool classic) {
-    classic_window = classic;
-}
-
-bool ClassicWindow() {
-    return classic_window;
-}
-
-Settings::GameListMode EffectiveGameListMode() {
-    return classic_window ? Settings::GameListMode::TreeView : values.game_list_mode.GetValue();
-}
-
 std::string ThemeFromConfig(const std::string& theme) {
     const bool light = theme == themes[size_t(Theme::Light)].second || theme == "default" ||
                        theme == "colorful";
@@ -104,8 +88,9 @@ bool IsDarkTheme() {
 Values values = {};
 
 Setting<u32, true>& CurrentGameIconSize() {
-    return EffectiveGameListMode() == Settings::GameListMode::TreeView ? values.game_icon_size
-                                                                       : values.game_cover_size;
+    return values.game_list_mode.GetValue() == Settings::GameListMode::TreeView
+               ? values.game_icon_size
+               : values.game_cover_size;
 }
 
 u32 CalculateWidth(u32 height, Settings::AspectRatio ratio) {

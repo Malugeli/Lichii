@@ -39,6 +39,7 @@
 #include "video_core/texture_cache/pending_download.h"
 #include "common/thread_worker.h"
 #include "video_core/compatible_formats.h"
+#include "video_core/buffer_cache/read_trap_tracker.h"
 #include "video_core/control/channel_state_cache.h"
 #include "video_core/delayed_destruction_ring.h"
 #include "video_core/engines/fermi_2d.h"
@@ -114,6 +115,7 @@ struct SampledTextureMemo {
         TSCEntry tsc{};
         u32 raw{};        ///< The handle word
         u32 view_index{}; ///< The texture header index the handle gives
+        u32 tic_index{};  ///< The clamped TIC table index bound_ids[] holds
         ImageViewId view{};
         SamplerId sampler{};
     };
@@ -414,6 +416,32 @@ public:
     /// Get the sampler id from the graphics/compute descriptor table in the specified index
     SamplerId GetSamplerId(u32 index, bool compute);
 
+    [[nodiscard]] u64 FrameTick() const noexcept {
+        return frame_tick;
+    }
+
+    [[nodiscard]] u64 SamplingChangeSerial() const noexcept {
+        return g_sampling_change_serial.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] const void* GraphicsImageTableKey() const noexcept {
+        return &channel_state->graphics_image_table;
+    }
+    [[nodiscard]] u64 GraphicsImageTableChanges() const noexcept {
+        return channel_state->graphics_image_table.changes;
+    }
+    [[nodiscard]] const void* GpuMemoryKey() const noexcept {
+        return gpu_memory;
+    }
+    using ImageSnapshot = typename DescriptorTable<Tegra::Texture::TICEntry, ImageViewId>::Snapshot;
+
+    [[nodiscard]] bool CaptureGraphicsImages(std::span<const ImageViewInOut> views,
+                                             ImageSnapshot& snapshot) const;
+
+    [[nodiscard]] bool GraphicsImagesMatch(const ImageSnapshot& snapshot) const noexcept {
+        return channel_state->graphics_image_table.MatchesSnapshot(*gpu_memory, snapshot);
+    }
+
     /// The graphics sampler table GetSamplerId(index, false) reads, and its binding generation.
     [[nodiscard]] const void* GraphicsSamplerTableKey() const noexcept {
         return &channel_state->graphics_sampler_table;
@@ -475,12 +503,20 @@ public:
     /// UpdateRenderTargets should be called before this
     Framebuffer* GetFramebuffer();
 
+    [[nodiscard]] u64 RenderTargetsSerial() const noexcept {
+        return render_targets_serial;
+    }
+
     /// Whether render target `index` was first written in an earlier frame: a target the title
     /// draws every frame, rather than one it fills once (Eglantine #874).
     [[nodiscard]] bool ColorTargetWrittenBeforeThisFrame(u32 index) noexcept;
 
     [[nodiscard]] const RenderTargets& GetRenderTargets() const noexcept {
         return render_targets;
+    }
+
+    [[nodiscard]] bool HasA2B10G10R10ColorRT() const noexcept {
+        return has_a2b10g10r10_color_rt;
     }
 
     [[nodiscard]] Runtime& GetRuntime() noexcept {
@@ -593,6 +629,16 @@ public:
     /// Prepare an image to be used
     void PrepareImage(ImageId image_id, bool is_modification, bool invalidate);
 
+    /// Forget armed read-trap bookkeeping for pages disarmed or uncached externally.
+    void ForgetReadTraps(DAddr cpu_addr, u64 size) {
+        if (size == 0 || cpu_addr >= ~(1ULL << 40)) {
+            return;
+        }
+        const DAddr begin = Common::AlignDown(cpu_addr, Core::DEVICE_PAGESIZE);
+        const DAddr end = Common::AlignUp(cpu_addr + size, Core::DEVICE_PAGESIZE);
+        read_trapped_ranges.Subtract(begin, end - begin);
+    }
+
     Common::SpinRecursiveMutex mutex;
 
 private:
@@ -636,6 +682,8 @@ private:
 
     /// Find or create an image view in the guest descriptor table
     ImageViewId VisitImageView(u32 index, bool compute);
+    ImageViewId VisitImageViewPrepared(u32 index, bool compute, bool uses_byte_offset,
+                                       bool native_tiling);
 
     /// Find or create a framebuffer with the given render target parameters
     FramebufferId GetFramebufferId(const RenderTargets& key);
@@ -680,17 +728,32 @@ private:
     /// Find or create a sampler from a guest descriptor sampler
     [[nodiscard]] SamplerId FindSampler(const TSCEntry& config, bool compute);
 
+    struct PendingRenderTarget {
+        ImageId image_id{};
+        ImageViewInfo view_info{};
+        ImageInfo info{};
+        GPUVAddr gpu_addr{};
+        size_t rt_cache_idx{};
+        bool uses_native_tiling{};
+        bool can_cache{};
+    };
+
     /// Find or create an image view for the given color buffer index
     [[nodiscard]] ImageViewId FindColorBuffer(size_t index);
+    [[nodiscard]] ImageViewId FindColorBufferPending(size_t index, PendingRenderTarget& pending);
 
     /// Find or create an image view for the depth buffer
     [[nodiscard]] ImageViewId FindDepthBuffer();
+    [[nodiscard]] ImageViewId FindDepthBufferPending(PendingRenderTarget& pending);
 
     [[nodiscard]] bool UsePaddedTargetWidths() const;
     void ClipPaddedTarget(ImageInfo& info) const;
 
     /// Find or create a view for a render target with the given image parameters
     [[nodiscard]] ImageViewId FindRenderTargetView(const ImageInfo& info, GPUVAddr gpu_addr);
+    [[nodiscard]] ImageViewId FindRenderTargetPending(const ImageInfo& info, GPUVAddr gpu_addr,
+                                                      PendingRenderTarget& pending);
+    [[nodiscard]] ImageViewId FinalizePendingRenderTarget(const PendingRenderTarget& pending);
 
     /// Iterates over all the images in a region calling func
     template <typename Func>
@@ -734,8 +797,28 @@ private:
     /// Per image view, the (channel, descriptor) entries of the channels' image_views maps that
     /// point to it. Deleting an image erased them by scanning every map (title 1: ~5,000 entries,
     /// 50-130 us for each deleted image, dozens a frame while the collector runs).
-    std::unordered_map<ImageViewId, boost::container::small_vector<std::pair<size_t, TICEntry>, 2>>
+    ::Common::unordered_map<ImageViewId,
+                            boost::container::small_vector<std::pair<size_t, TICEntry>, 2>>
         image_view_descriptors;
+
+    struct ImageViewTicSlot {
+        size_t channel;
+        u32 index;
+        bool compute;
+        bool operator==(const ImageViewTicSlot&) const noexcept = default;
+    };
+    struct ImageViewTicSlots {
+        static constexpr size_t MAX_TRACKED_SLOTS = 16;
+        boost::container::small_vector<ImageViewTicSlot, 4> slots;
+        bool overflowed{};
+    };
+    /// Flat per-ImageViewId index of the TIC table slots holding it, so DeleteImage and
+    /// InvalidateScale evict only those slots instead of invalidating every channel's full table.
+    std::vector<ImageViewTicSlots> image_view_tic_slots;
+
+    void BindImageViewTicSlot(DescriptorTable<TICEntry, ImageViewId>& table, u32 index,
+                              ImageViewId view_id, bool compute);
+    void EvictImageViewTicSlots(std::span<const ImageViewId> removed_views);
 
     /// Remove framebuffers using the given image views from the cache
     void RemoveFramebuffers(std::span<const ImageViewId> removed_views);
@@ -814,16 +897,45 @@ private:
     RenderTargets render_targets;
     u64 render_targets_serial = 0;
     u32 rt_active_mask = 0;
+    bool has_a2b10g10r10_color_rt = false;
     std::array<ImageId, 8> rt_image_id{};
     ImageId rt_depth_image_id{};
+    bool has_failed_render_target = false;
     Churn churn;
     u64 image_view_removal_serial = 0;
+    u64 image_structure_serial = 0;
     u64 feedback_render_targets_serial = 0;
     bool feedback_depth_dirty = true;
     FramebufferId last_framebuffer_id{};
     u64 last_framebuffer_serial = 0;
 
+    struct RenderTargetViewCacheEntry {
+        const Tegra::MemoryManager* gpu_memory{};
+        u64 host_serial{};
+        u64 structure_serial{};
+        u64 view_removal_serial{};
+        GPUVAddr gpu_addr{};
+        PixelFormat format{PixelFormat::Invalid};
+        ImageType type{ImageType::e1D};
+        SubresourceExtent resources{};
+        Extent3D size{};
+        Extent3D block{};
+        u32 pitch{};
+        u32 layer_stride{};
+        u32 num_samples{};
+        u32 tile_width_spacing{};
+        bool uses_native_tiling{};
+        bool maxwell_gob_layout{};
+        bool rescaleable{};
+        bool downscaleable{};
+        ImageViewId view_id{};
+    };
+    static constexpr size_t RenderTargetViewCacheSize = 32;
+    std::array<RenderTargetViewCacheEntry, RenderTargetViewCacheSize> rt_view_cache{};
+
     ::Common::unordered_map<RenderTargets, FramebufferId> framebuffers;
+    ::Common::unordered_map<ImageViewId, boost::container::small_vector<RenderTargets, 4>>
+        view_framebuffers;
     ::Common::unordered_map<u64, std::vector<ImageMapId>, Common::IdentityHash<u64>> page_table;
     ::Common::unordered_map<ImageId, boost::container::small_vector<ImageViewId, 16>> sparse_views;
 
@@ -1012,6 +1124,9 @@ private:
     struct BufferDownload {
         GPUVAddr address;
         size_t size;
+        size_t row_bytes{};
+        size_t row_pitch{};
+        u32 rows{};
     };
 
     using PendingDownload = PendingImageDownload<Image>;
@@ -1078,6 +1193,8 @@ private:
     /// Bytes of images per device memory block, for the collector (refreshed every 60 frames).
     std::unordered_map<u64, u64> block_image_bytes;
     u64 block_image_bytes_frame{~0ULL};
+    std::vector<ImageId> gc_candidates;
+    std::vector<std::pair<double, ImageId>> gc_ordered;
     DelayedDestructionRing<ImageView, TICKS_TO_DESTROY> sentenced_image_view;
     DelayedDestructionRing<Framebuffer, TICKS_TO_DESTROY> sentenced_framebuffers;
 
@@ -1097,6 +1214,33 @@ private:
     } upload_trace;
     Tegra::Texture::UnswizzleWorker unswizzle_worker;
 
+    /// Arms fine-grained read traps for GPU-modified image memory so reactive flushing does not
+    /// need blanket read protection on read-only cached pages.
+    void ArmReadTraps(DAddr cpu_addr, u64 size) {
+        if (size == 0 || cpu_addr >= ~(1ULL << 40)) {
+            return;
+        }
+        const DAddr begin = Common::AlignDown(cpu_addr, Core::DEVICE_PAGESIZE);
+        const DAddr end = Common::AlignUp(cpu_addr + size, Core::DEVICE_PAGESIZE);
+        read_trapped_ranges.Arm(begin, end - begin, [this](DAddr part, u64 part_size) {
+            device_memory.ArmReadTraps(part, part_size);
+        });
+    }
+
+    void ArmImageReadTraps(ImageBase& image) {
+        if (False(image.flags & ImageFlagBits::Tracked)) {
+            return;
+        }
+        if (False(image.flags & ImageFlagBits::Sparse)) {
+            ArmReadTraps(image.cpu_addr, image.guest_size_bytes);
+            return;
+        }
+        ForEachSparseSegment(image,
+                             [this]([[maybe_unused]] GPUVAddr gpu_addr, DAddr cpu_addr,
+                                    size_t size) { ArmReadTraps(cpu_addr, size); });
+    }
+
+    ReadTrapTracker read_trapped_ranges;
     u64 modification_tick = 0;
     u64 frame_tick = 0;
 

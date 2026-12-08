@@ -15,11 +15,7 @@
 #include <QFileInfo>
 #include <QFutureWatcher>
 #include <QHeaderView>
-#include <QHBoxLayout>
 #include <QJsonArray>
-#include <QLabel>
-#include <QLineEdit>
-#include <QToolButton>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QList>
@@ -172,8 +168,7 @@ GameList::GameList(FileSys::VirtualFilesystem vfs_, FileSys::ManualContentProvid
     setLayout(layout);
 
     item_model = new GameListModel(vfs, provider, play_time_manager, system, this);
-    // The old window (Basic) groups games under their folders, which open and close.
-    item_model->SetFlat(!UISettings::ClassicWindow());
+    item_model->SetFlat(true);
     library_model = new GameListViewModel(item_model, this);
 
     SetupViews();
@@ -181,44 +176,6 @@ GameList::GameList(FileSys::VirtualFilesystem vfs_, FileSys::ManualContentProvid
     search_field = new GameListSearchField(this);
     connect(search_field, &QLineEdit::textChanged, this, &GameList::SetFilterText);
     connect(search_field, &GameListSearchField::Submitted, this, &GameList::PlaySingleResult);
-    if (UISettings::ClassicWindow()) {
-        // The old filter bar under the list.
-        classic_filter = new QWidget(this);
-        auto* row = new QHBoxLayout(classic_filter);
-        row->setContentsMargins(8, 8, 8, 8);
-        row->setSpacing(10);
-        row->addWidget(new QLabel(tr("Filter:"), classic_filter));
-        classic_filter_edit = new QLineEdit(classic_filter);
-        classic_filter_edit->setPlaceholderText(tr("Enter pattern to filter"));
-        classic_filter_edit->setClearButtonEnabled(true);
-        row->addWidget(classic_filter_edit);
-        classic_filter_result = new QLabel(classic_filter);
-        row->addWidget(classic_filter_result);
-        auto* close = new QToolButton(classic_filter);
-        close->setText(QStringLiteral("X"));
-        close->setCursor(Qt::ArrowCursor);
-        close->setStyleSheet(
-            QStringLiteral("QToolButton{ border: none; padding: 0px; color: "
-                           "#000000; font-weight: bold; background: #F0F0F0; }"
-                           "QToolButton:hover{ border: none; padding: 0px; color: "
-                           "#EEEEEE; font-weight: bold; background: #E81123}"));
-        row->addWidget(close);
-        connect(classic_filter_edit, &QLineEdit::textChanged, this, &GameList::SetFilterText);
-        connect(classic_filter_edit, &QLineEdit::returnPressed, this, [this] {
-            if (result_count == 1 && !m_populating) {
-                // Clearing the filter lists every game again, which moves first_result.
-                const QPersistentModelIndex found = first_result;
-                classic_filter_edit->clear();
-                ValidateEntry(found);
-            }
-        });
-        connect(close, &QToolButton::clicked, this, [this] {
-            ClearFilter();
-            emit FilterBarClosed();
-        });
-        layout->addWidget(classic_filter);
-        classic_filter->setVisible(UISettings::values.show_filter_bar.GetValue());
-    }
 
     controller_navigation = new ControllerNavigation(system.HIDCore(), this);
 
@@ -241,12 +198,6 @@ GameList::GameList(FileSys::VirtualFilesystem vfs_, FileSys::ManualContentProvid
                     return;
                 }
                 if (!this->isActiveWindow()) {
-                    return;
-                }
-                // Hidden behind another home screen (Channel), the list must not take the
-                // controller's presses: the d-pad would move its unseen selection and A would
-                // start that game.
-                if (!this->isVisible() || !controller_navigation_enabled) {
                     return;
                 }
                 QKeyEvent* event = new QKeyEvent(QEvent::KeyPress, key, Qt::NoModifier);
@@ -347,51 +298,7 @@ void GameList::SetupViews() {
     }
 }
 
-void GameList::SetFilterVisible(bool visible) {
-    if (classic_filter) {
-        classic_filter->setVisible(visible);
-    }
-}
-
-void GameList::ClearFilter() {
-    if (classic_filter_edit) {
-        classic_filter_edit->clear();
-    }
-}
-
-void GameList::ApplyClassicExpansion() {
-    if (!UISettings::ClassicWindow()) {
-        return;
-    }
-    const bool filtering = !filter_text.isEmpty();
-    for (int row = 0; row < library_model->rowCount(); ++row) {
-        const auto item = library_model->index(row, 0);
-        const auto type = item.data(GameListItem::TypeRole).value<GameListItemType>();
-        bool expanded = filtering;
-        if (type == GameListItemType::Favorites) {
-            expanded = expanded || UISettings::values.favorites_expanded.GetValue();
-        } else if (type == GameListItemType::CustomDir || type == GameListItemType::SdmcDir ||
-                   type == GameListItemType::UserNandDir || type == GameListItemType::SysNandDir) {
-            const int dir = item.data(GameListDir::GameDirRole).toInt();
-            if (!filtering && dir >= 0 && dir < UISettings::values.game_dirs.size()) {
-                expanded = UISettings::values.game_dirs[dir].expanded;
-            }
-        } else {
-            continue;
-        }
-        // Opened from here, not by the player: the saved state stays as it is.
-        const QSignalBlocker blocker(tree_view);
-        tree_view->setExpanded(item, expanded);
-    }
-}
-
 void GameList::SetFilterFocus() {
-    if (classic_filter_edit) {
-        if (classic_filter->isVisible()) {
-            classic_filter_edit->setFocus(Qt::ShortcutFocusReason);
-        }
-        return;
-    }
     if (search_field->isVisible()) {
         search_field->setFocus(Qt::ShortcutFocusReason);
     }
@@ -535,10 +442,6 @@ void GameList::OnPopulate() {
 }
 
 void GameList::PopulateAsync(QVector<UISettings::GameDir>& game_dirs) {
-    if (UISettings::ClassicWindow()) {
-        // The scan builds the folder rows off the GUI thread, from the icons looked up here.
-        ResolveClassicFolderIcons();
-    }
     item_model->PopulateAsync(game_dirs);
 }
 
@@ -565,8 +468,7 @@ void GameList::UnloadController() {
 }
 
 void GameList::ResetViewMode() {
-    // The old window shows the list with its columns.
-    const auto mode = UISettings::EffectiveGameListMode();
+    const auto mode = UISettings::values.game_list_mode.GetValue();
     game_list_mode = mode;
     const bool view_focused = m_currentView && m_currentView->hasFocus();
     const QModelIndex selected = SelectedGame();
@@ -606,10 +508,9 @@ void GameList::ResetViewMode() {
 
     m_currentView->setVisible(true);
     Spotlight::FadeIn(m_currentView);
-    const int side_margin = newTreeMode && !classic_filter ? 36 : 0;
-    layout->setContentsMargins(side_margin,
-                               newTreeMode && !classic_filter ? GameGrid::HeaderOverlap : 0,
-                               side_margin, 0);
+    const int side_margin = newTreeMode ? 36 : 0;
+    layout->setContentsMargins(side_margin, newTreeMode ? GameGrid::HeaderOverlap : 0, side_margin,
+                               0);
     // MainWindow switches the view right after starting the first populate; keep it disabled
     // until that finishes, as OnPopulate does for every other populate.
     m_currentView->setEnabled(!m_populating);
@@ -645,7 +546,6 @@ void GameList::ResetViewMode() {
 
 void GameList::ApplyFilter() {
     library_model->SetFilter(filter_text, platform);
-    ApplyClassicExpansion();
     UpdateLibrary();
 }
 
@@ -686,13 +586,6 @@ void GameList::UpdateLibrary() {
         }
     };
     visit(visit, {}, true);
-    if (classic_filter_result) {
-        if (filter_text.isEmpty()) {
-            total_games = result_count;
-        }
-        classic_filter_result->setText(
-            tr("%1 of %n result(s)", "", std::max(total_games, result_count)).arg(result_count));
-    }
     if (!SelectedGame().isValid() && first_visible.isValid()) {
         m_currentView->setCurrentIndex(previous.isValid() ? previous : first_visible);
     }
@@ -1249,20 +1142,6 @@ void GameList::AddGamePopup(Spotlight::Menu& context_menu, u64 program_id, const
     QAction* clear_favorites = add(*more, tr("Clear favourites"), u"star");
     clear_favorites->setVisible(!UISettings::values.favorited_ids.empty());
     connect(clear_favorites, &QAction::triggered, this, [this] {
-        if (UISettings::ClassicWindow()) {
-            // Basic's Favorites group holds a copy of each favourite: it empties. It is found by
-            // its type, not its place: a rescan may be rebuilding the rows under the menu, and
-            // the first row may then be a folder, or there may be none.
-            for (int i = 0; i < item_model->rowCount(); ++i) {
-                QStandardItem* const row = item_model->item(i);
-                if (row != nullptr &&
-                    row->type() == static_cast<int>(GameListItemType::Favorites)) {
-                    row->removeRows(0, row->rowCount());
-                    break;
-                }
-            }
-            ApplyFilter();
-        }
         UISettings::values.favorited_ids.clear();
         m_currentView->viewport()->update();
         emit SaveConfig();

@@ -3,8 +3,6 @@
 
 #pragma once
 
-#include <memory>
-
 #include <QStatusBar>
 
 class QLabel;
@@ -37,12 +35,6 @@ public:
     ShaderChip* Shaders() const {
         return shaders;
     }
-    /// Shaders being built now and left to build.
-    void SetShaderProgress(int building, int remaining);
-    /// The Basic home screen's old window shows the old status bar: plain labels, no chips.
-    bool Classic() const {
-        return classic != nullptr;
-    }
 
 signals:
     void ExpandRequested();
@@ -61,14 +53,6 @@ private:
     BarMetrics* metrics;
     bool collapsed = false;
     int extra_height = 0;
-
-    struct ClassicLabels {
-        QLabel* shaders;
-        QLabel* speed;
-        QLabel* fps;
-        QLabel* frame;
-    };
-    std::unique_ptr<ClassicLabels> classic;
 };
 
 } // namespace Spotlight

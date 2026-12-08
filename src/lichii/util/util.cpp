@@ -38,10 +38,6 @@ bool RunningUnderGamescope() {
 
 QIcon MenuIcon(const char* name) {
     QIcon icon;
-    // The Basic window's classic look has no menu icons.
-    if (UISettings::ClassicWindow()) {
-        return icon;
-    }
     if (Spotlight::IsLight()) {
         const auto path = QStringLiteral(":/lichii/icons/menu_%1%2.png");
         for (const qreal ratio : {1.0, 2.0}) {

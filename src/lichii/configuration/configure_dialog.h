@@ -8,17 +8,9 @@
 
 #include <functional>
 #include <memory>
-#include <optional>
 #include <utility>
 #include <vector>
-#include <QComboBox>
 #include <QDialog>
-#include <QList>
-#include <QPixmap>
-#include <QPointer>
-#include <QString>
-#include "common/common_types.h"
-#include "common/settings_enums.h"
 #include "qt_common/config/uisettings.h"
 #include "qt_common/util/vk.h"
 
@@ -54,7 +46,6 @@ class QCheckBox;
 class QColor;
 class QComboBox;
 class QLabel;
-class QDateEdit;
 class QSlider;
 class QtConfig;
 class QVBoxLayout;
@@ -97,17 +88,6 @@ public:
     /// Drop the controller edits that were not applied; the Controls tab changes them live.
     void RestoreInputConfiguration();
 
-    /// Opens on the Controls page, where each player's buttons are mapped.
-    void OpenControls();
-
-    /// The games the Artwork page offers icons and banners for.
-    struct ArtworkGame {
-        QString title;
-        u64 program_id = 0;
-        QPixmap icon;
-    };
-    void SetArtworkGames(QList<ArtworkGame> games);
-
     /// A new interface language was applied: the dialog closed to be opened again translated.
     bool ReopenRequested() const {
         return reopen_requested;
@@ -123,8 +103,6 @@ signals:
     void GraphicsPresetChanged();
     /// The background brightness slider moved; Spotlight::BackgroundTone holds the preview.
     void BackgroundTonePreviewed();
-    /// A game's custom icon was set or removed on the Artwork page.
-    void CustomArtworkChanged(u64 program_id);
 
 private:
     void changeEvent(QEvent* event) override;
@@ -152,8 +130,6 @@ private:
     void BuildGraphics(int graphics);
     void BuildControls(int category);
     void BuildShortcuts(int general);
-    void BuildArtwork(int artwork);
-    void BuildChannel(int category);
     void BuildSystem(int system_page);
     void RebuildProfiles();
     void EnsureInput();
@@ -235,37 +211,6 @@ private:
     Spotlight::SettingsPage* settings_page = nullptr;
     Spotlight::ToggleSwitch* start_fullscreen = nullptr;
     QSlider* background_tone = nullptr;
-    QSlider* channel_music_volume = nullptr;
-    QSlider* channel_background_opacity = nullptr;
-    // Channel colours picked here (#rrggbb, empty for the theme's), saved on OK.
-    QString channel_menu_color;
-    QString channel_button_color;
-    QString channel_highlight_color;
-    bool channel_colors_shown = false;
-    QDateEdit* channel_birthday = nullptr;
-    bool channel_birthday_changed = false; // Saved only once the player picks a day.
-    QSlider* channel_fps = nullptr;
-    QSlider* channel_cache_mb = nullptr;
-    QCheckBox* channel_animated_art = nullptr;
-    QCheckBox* channel_effects = nullptr;
-    QCheckBox* channel_bar_icons = nullptr;
-    QSlider* channel_grid_columns = nullptr;
-    QSlider* channel_grid_rows = nullptr;
-    QSlider* channel_tile_height = nullptr; // In steps of 5%.
-    std::optional<Settings::LauncherStyle> pending_launcher_style;
-    QCheckBox* alternate_home_screens = nullptr;
-    QCheckBox* pause_menu_chord = nullptr;
-    int controls_category = -1;
-    QList<ArtworkGame> artwork_games;
-    // The Artwork page's game list and its "add games" note, once the page is built.
-    QPointer<QComboBox> artwork_game_box;
-    QPointer<QWidget> artwork_empty_note;
-    QCheckBox* channel_auto_order = nullptr;
-    QCheckBox* channel_sounds = nullptr;
-    QCheckBox* channel_animations = nullptr;
-    QCheckBox* channel_intro = nullptr;
-    QCheckBox* channel_music = nullptr;
-    QCheckBox* channel_game_music = nullptr;
     QVector<UISettings::GameDir> game_dirs;
     Spotlight::ToggleSwitch* scan_game_folders = nullptr;
     QVBoxLayout* folders_layout = nullptr;

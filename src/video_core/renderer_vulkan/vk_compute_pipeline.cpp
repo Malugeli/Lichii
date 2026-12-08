@@ -237,15 +237,37 @@ ComputePipeline::ComputePipeline(const Device& device_, Scheduler& scheduler, vk
             if constexpr (requires { desc.handle_program; }) {
                 if (desc.handle_program != ~0U) {
                     handle_cbufs = ~0U;
+                    dynamic_handle_cbufs = ~0U;
+                    continue;
                 }
             }
             if constexpr (requires { desc.secondary_cbuf_index; }) {
                 if (desc.has_secondary) {
-                    handle_cbufs |=
-                        desc.secondary_cbuf_index < 32 ? 1U << desc.secondary_cbuf_index : ~0U;
+                    if (desc.secondary_cbuf_index < 32) {
+                        handle_cbufs |= 1U << desc.secondary_cbuf_index;
+                        handle_cbuf_ranges.push_back(
+                            {desc.secondary_cbuf_index, desc.secondary_cbuf_offset, sizeof(u32)});
+                    } else {
+                        handle_cbufs = ~0U;
+                        dynamic_handle_cbufs = ~0U;
+                    }
                 }
             }
-            handle_cbufs |= desc.cbuf_index < 32 ? 1U << desc.cbuf_index : ~0U;
+            if (desc.cbuf_index < 32) {
+                handle_cbufs |= 1U << desc.cbuf_index;
+                u32 bytes = 2 * sizeof(u64); // SSBO descriptor (addr + size)
+                if constexpr (requires { desc.size_shift; }) {
+                    bytes = desc.count == 0
+                                ? 0U
+                                : ((desc.count - 1) << desc.size_shift) + sizeof(u32);
+                }
+                if (bytes != 0) {
+                    handle_cbuf_ranges.push_back({desc.cbuf_index, desc.cbuf_offset, bytes});
+                }
+            } else {
+                handle_cbufs = ~0U;
+                dynamic_handle_cbufs = ~0U;
+            }
         }
     };
     add_handle_cbufs(info.storage_buffers_descriptors);

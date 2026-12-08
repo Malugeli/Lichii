@@ -2670,12 +2670,17 @@ TEST_CASE("Split front passes equal and mask acquires only on what their word se
     CHECK(acquire(Equal, 5));
     CHECK(acquire(Mask, 4));
     drains(0);
-    // Not met by what the word settles at: it drains as before and waits. A poll passes once
-    // memory meets it, without a drain.
+    // Not met by what the word settles at: reports NotMet (no operation drain) and waits; polls
+    // while still unmet stay on the 1 ms valve without draining, and a poll passes once memory
+    // meets it, without a drain.
     const u64 operations = stats.drain_operation.load();
+    const u64 not_met = stats.trigger_not_met.load();
     CHECK_FALSE(acquire(Equal, 6));
-    CHECK(stats.drain_operation.load() == operations + 1);
+    CHECK(stats.drain_operation.load() == operations);
+    CHECK(stats.trigger_not_met.load() == not_met + 1);
     drains(1);
+    CHECK_FALSE(dma_pusher.puller.ResumeAcquire(dma_pusher));
+    drains(0);
     f.memory.Write<u32>(word, 6);
     CHECK(dma_pusher.puller.ResumeAcquire(dma_pusher));
     drains(0);
@@ -2811,15 +2816,34 @@ TEST_CASE("Split front passes equal and mask acquires only on what their word se
     CHECK(dma_pusher.puller.ResumeAcquire(dma_pusher));
     drains(0);
 
-    // GPU acquires read a word mirrored releases go beside from the mirror shadow.
-    const u64 elsewhere = unsettled(AcquireUnsettled::Elsewhere);
+    // GPU acquires read a diverted word from the mirror shadow without draining when no write is queued.
     Tegra::Nx2AddSemaphoreRegion(word & ~GPUVAddr{0xfff});
     Tegra::Nx2MirrorShadow::Get().NoteDirectRelease(word_device, word);
     CHECK(acquire(Equal, 11));
-    drains(1);
-    CHECK(unsettled(AcquireUnsettled::Elsewhere) == elsewhere + 1);
+    drains(0);
     Tegra::Nx2MirrorShadow::Get().Clear();
     Tegra::Nx2RemoveSemaphoreRegion(word & ~GPUVAddr{0xfff});
+
+    // SettledWordAt reports Elsewhere on the syncpoint shim while an increment is in flight.
+    f.memory.SetNativeSyncpointShim(word);
+    release = false;
+    split.Defer(
+        [&release] {
+            while (!release.load()) {
+                std::this_thread::yield();
+            }
+        },
+        0, VideoCommon::GpuSplit::Writes::Noted);
+    split.NoteSyncpointIncrement(0, VideoCommon::GpuSplit::Landing::AtRun);
+    split.Publish();
+    {
+        AcquireUnsettled why{};
+        CHECK_FALSE(split.SettledWordAt(f.memory, word, word_device, why));
+        CHECK(why == AcquireUnsettled::Elsewhere);
+    }
+    release = true;
+    split.Drain(VideoCommon::DrainSite::Other);
+    f.memory.SetNativeSyncpointShim(0);
 
     // A list word the back owes reads as its placeholder until it lands (Nx2NoteOwedListWord),
     // bit 31 set: what memory holds there decides nothing.
@@ -3175,4 +3199,129 @@ TEST_CASE("Split back runs counter resets and render enable modes in order withi
     const u64 serial = recorder.events[0].serial;
     CHECK(recorder.events ==
           std::vector<Event>{{false, serial}, {true, 0}, {false, serial}, {false, serial}});
+}
+
+TEST_CASE("Split front elides unchanged bind_groups writes and batches CbBind changes",
+          "[video_core][gpu_split_dependencies]") {
+    using Access = VideoCommon::GpuSplitTestAccess;
+    const auto fixture = std::make_unique<Fixture>();
+    Fixture& f = *fixture;
+    const auto split_owner = std::make_unique<VideoCommon::GpuSplit>();
+    VideoCommon::GpuSplit& split = *split_owner;
+    Access::Initialize(split, f.system);
+
+    auto& engine = f.fast;
+    constexpr u32 bind_method = MAXWELL3D_REG_INDEX(bind_groups[0].raw_config);
+    constexpr u32 cb_size = MAXWELL3D_REG_INDEX(const_buffer.size);
+    constexpr u32 cb_addr_h = MAXWELL3D_REG_INDEX(const_buffer.address_high);
+    constexpr u32 cb_addr_l = MAXWELL3D_REG_INDEX(const_buffer.address_low);
+    // Match real Vulkan dirty tables where bind_groups[stage].raw_config sets no extra dirty flags.
+    engine.dirty.tables[0][bind_method] = 0;
+    engine.dirty.tables[1][bind_method] = 0;
+    // Enable slot 0 at address 0x10000, size 0x100.
+    engine.FrontCallMethod(f.system, split, cb_size, 0x100, true);
+    engine.FrontCallMethod(f.system, split, cb_addr_h, 0, true);
+    engine.FrontCallMethod(f.system, split, cb_addr_l, 0x10000, true);
+    engine.FrontCallMethod(f.system, split, bind_method, 0x1, true);
+    const u64 pos_after_first = split.Position();
+    // Repeating the exact same bind_groups write with unchanged const_buffer must be elided.
+    engine.FrontCallMethod(f.system, split, bind_method, 0x1, true);
+    CHECK(split.Position() == pos_after_first);
+    // Changing the const_buffer address and re-binding must NOT be elided.
+    engine.FrontCallMethod(f.system, split, cb_addr_l, 0x20000, true);
+    engine.FrontCallMethod(f.system, split, bind_method, 0x1, true);
+    CHECK(split.Position() > pos_after_first);
+    Access::RunBack(split);
+    CHECK(engine.regs.const_buffer.address_low == 0x20000);
+    CHECK(engine.regs.bind_groups[0].raw_config == 0x1);
+    CHECK(engine.state.shader_stages[0].const_buffers[0].address == 0x20000);
+    CHECK(engine.state.shader_stages[0].const_buffers[0].size == 0x100);
+    CHECK(engine.state.shader_stages[0].const_buffers[0].enabled);
+}
+
+TEST_CASE("Deferred inline invalidations reach the buffer cache even with SkipCpuInnerInvalidation",
+          "[video_core][invalidation_accumulator]") {
+    struct InvalRecorder final : VideoCore::RasterizerInterface {
+        void Draw(bool, u32) override {}
+        void DrawTexture() override {}
+        void Clear(u32) override {}
+        void DispatchCompute() override {}
+        void ResetCounter(VideoCommon::QueryType) override {}
+        void Query(GPUVAddr, VideoCommon::QueryType, VideoCommon::QueryPropertiesFlags, u32,
+                   u32) override {}
+        void BindGraphicsUniformBuffer(size_t, u32, GPUVAddr, u32) override {}
+        void DisableGraphicsUniformBuffer(size_t, u32) override {}
+        void SignalFence(std::function<void()>&& func) override {
+            func();
+        }
+        void SyncOperation(std::function<void()>&& func) override {
+            func();
+        }
+        void SignalSyncPoint(u32) override {}
+        void SignalReference() override {}
+        void ReleaseFences(bool) override {}
+        void FlushAll() override {}
+        void FlushRegion(DAddr, u64, VideoCommon::CacheType) override {}
+        bool MustFlushRegion(DAddr, u64, VideoCommon::CacheType) override {
+            return false;
+        }
+        VideoCore::RasterizerDownloadArea GetFlushArea(DAddr addr, u64 size) override {
+            return {addr, addr + size, false};
+        }
+        void InvalidateRegion(DAddr addr, u64 size, VideoCommon::CacheType which) override {
+            invalidations.emplace_back(addr, size, which);
+        }
+        void OnCacheInvalidation(DAddr, u64) override {}
+        bool OnCPUWrite(DAddr, u64) override {
+            return false;
+        }
+        void InvalidateGPUCache() override {}
+        void UnmapMemory(DAddr, u64) override {}
+        void ModifyGPUMemory(size_t, GPUVAddr, u64) override {}
+        void FlushAndInvalidateRegion(DAddr, u64, VideoCommon::CacheType) override {}
+        void WaitForIdle() override {}
+        void FragmentBarrier() override {}
+        void TiledCacheBarrier() override {}
+        void FlushCommands() override {}
+        void TickFrame() override {}
+        Tegra::Engines::AccelerateDMAInterface& AccessAccelerateDMA() override {
+            std::terminate();
+        }
+        void AccelerateInlineToMemory(GPUVAddr, size_t, std::span<const u8>) override {}
+
+        std::vector<std::tuple<DAddr, u64, VideoCommon::CacheType>> invalidations;
+    };
+
+    const bool saved_skip = Settings::values.skip_cpu_inner_invalidation.GetValue();
+    const bool saved_keep = Settings::values.keep_cpu_inner_invalidation;
+    SCOPE_EXIT {
+        Settings::values.skip_cpu_inner_invalidation.SetValue(saved_skip);
+        Settings::values.keep_cpu_inner_invalidation = saved_keep;
+    };
+    Settings::values.skip_cpu_inner_invalidation.SetValue(true);
+    Settings::values.keep_cpu_inner_invalidation = false;
+
+    const auto fixture = std::make_unique<Fixture>();
+    Fixture& f = *fixture;
+    InvalRecorder recorder;
+    f.memory.BindRasterizer(&recorder);
+
+    constexpr GPUVAddr gpu_base = 0x100000;
+    constexpr DAddr dev_base = 0x200000;
+    f.memory.Map(gpu_base, dev_base, 0x4000, Tegra::PTEKind::PITCH, false);
+
+    // Deferred inline-to-memory invalidation must still invalidate all caches (including BufferCache).
+    f.memory.AccumulateInvalidation(gpu_base + 0x100, 0x70);
+    f.memory.FlushCaching();
+    REQUIRE(recorder.invalidations.size() == 1);
+    CHECK(True(std::get<2>(recorder.invalidations[0]) & VideoCommon::CacheType::BufferCache));
+
+    // Regular cached block writes (WriteBlockCached -> InnerInvalidation) still skip BufferCache.
+    recorder.invalidations.clear();
+    const u32 word = 0x12345678;
+    f.memory.WriteBlockCached(gpu_base + 0x2000, &word, sizeof(word));
+    f.memory.FlushCaching();
+    REQUIRE(recorder.invalidations.size() == 1);
+    CHECK_FALSE(True(std::get<2>(recorder.invalidations[0]) & VideoCommon::CacheType::BufferCache));
+    CHECK(True(std::get<2>(recorder.invalidations[0]) & VideoCommon::CacheType::TextureCache));
 }

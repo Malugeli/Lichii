@@ -47,9 +47,59 @@ void DecorateNonUniform(EmitContext& ctx, Id object) {
     ctx.non_uniform_ids.insert(object.value);
 }
 
+[[nodiscard]] bool IsProvablyDynamicallyUniform(const IR::Value& value, int depth = 0) {
+    if (value.IsImmediate()) {
+        return true;
+    }
+    if (depth >= 8) {
+        return false;
+    }
+    const IR::Inst* const inst = value.TryInstRecursive();
+    if (!inst) {
+        return false;
+    }
+    switch (inst->GetOpcode()) {
+    case IR::Opcode::GetCbufU32:
+    case IR::Opcode::GetCbufU32x2:
+    case IR::Opcode::IAdd32:
+    case IR::Opcode::ISub32:
+    case IR::Opcode::IMul32:
+    case IR::Opcode::ShiftLeftLogical32:
+    case IR::Opcode::ShiftRightLogical32:
+    case IR::Opcode::ShiftRightArithmetic32:
+    case IR::Opcode::BitwiseAnd32:
+    case IR::Opcode::BitwiseOr32:
+    case IR::Opcode::BitwiseXor32:
+    case IR::Opcode::BitFieldUExtract:
+    case IR::Opcode::BitFieldSExtract:
+    case IR::Opcode::BitFieldInsert:
+    case IR::Opcode::UMin32:
+    case IR::Opcode::UMax32:
+    case IR::Opcode::SMin32:
+    case IR::Opcode::SMax32:
+    case IR::Opcode::CompositeExtractU32x2:
+    case IR::Opcode::CompositeExtractU32x3:
+    case IR::Opcode::CompositeExtractU32x4: {
+        const size_t n = inst->NumArgs();
+        for (size_t i = 0; i < n; ++i) {
+            if (!IsProvablyDynamicallyUniform(inst->Arg(i), depth + 1)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
 [[nodiscard]] bool MarkNonUniform(EmitContext& ctx, Id idx, const IR::Value& index,
                                   NonUniformKind kind) {
-    if (index.IsImmediate() || !IsNonUniformSupported(ctx.profile, kind)) {
+    const bool uniform_index = (kind == NonUniformKind::UniformTexelBuffer ||
+                                kind == NonUniformKind::StorageTexelBuffer)
+                                   ? index.IsImmediate()
+                                   : IsProvablyDynamicallyUniform(index);
+    if (uniform_index || !IsNonUniformSupported(ctx.profile, kind)) {
         return false;
     }
     DecorateNonUniform(ctx, idx);

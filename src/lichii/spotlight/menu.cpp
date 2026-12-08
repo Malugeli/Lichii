@@ -156,8 +156,7 @@ public:
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override {
         auto* menu = qobject_cast<QMenu*>(watched);
-        // The Basic window's classic look leaves menus to the style.
-        if (!menu || UISettings::ClassicWindow()) {
+        if (!menu) {
             return false;
         }
         switch (event->type()) {

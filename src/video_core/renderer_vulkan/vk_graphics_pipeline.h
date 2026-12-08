@@ -301,14 +301,17 @@ public:
         /// Not value-initialized: the small vectors' inline storage stays untouched.
         BackHalf() {}
 
-        /// Texture and image handles as read from memory, in descriptor order.
-        boost::container::small_vector<u32, 32> handles;
-        /// Buffer descriptor entries, stage by stage.
-        boost::container::small_vector<DescriptorUpdateEntry, 32> entries;
+        // Hot scalar header fields grouped up front so they share the initial cache lines.
+        u64 stamp{};
+        /// When non-zero, enabled vertex buffer slots to rebind on a new command buffer epoch.
+        u32 ensure_vertex_mask{};
         std::array<u16, NUM_STAGES> stage_entries{};
+        /// Texture and image handles as read from memory, in descriptor order.
+        boost::container::small_vector<u32, 24> handles;
+        /// Buffer descriptor entries, stage by stage.
+        boost::container::small_vector<DescriptorUpdateEntry, 24> entries;
         /// The buffer commands, played on GPURender as the draw's stamp.
         VideoCommon::CommandArena commands;
-        u64 stamp{};
     };
     /// Per stage, the constant buffers the back reads handles and storage buffer descriptors
     /// from (all of them where a handle is computed at draw time).
@@ -329,13 +332,36 @@ public:
         return configure_func(this, is_indexed, deferred);
     }
 
+    [[nodiscard]] static u64 QuickKeyHash(const GraphicsPipelineCacheKey& k) noexcept {
+        u64 s0{};
+        u64 cf{};
+        std::memcpy(&s0, &k.state, sizeof(s0));
+        std::memcpy(&cf, k.state.color_formats.data(), sizeof(cf));
+        u64 h = k.unique_hashes[1] ^ (k.unique_hashes[5] * 0x9e3779b97f4a7c15ULL);
+        h ^= (k.unique_hashes[0] ^ k.unique_hashes[2] ^ k.unique_hashes[3] ^ k.unique_hashes[4]) *
+             0xbf58476d1ce4e5b9ULL;
+        h ^= (s0 ^ (cf * 0x517cc1b727220a95ULL) ^ k.state.raw2) * 0x94d049bb133111ebULL;
+        return h;
+    }
+
     [[nodiscard]] GraphicsPipeline* Next(const GraphicsPipelineCacheKey& current_key) noexcept {
         if (key == current_key) {
             return this;
         }
-        const auto it{std::find(transition_keys.begin(), transition_keys.end(), current_key)};
-        return it != transition_keys.end() ? transitions[std::distance(transition_keys.begin(), it)]
-                                           : nullptr;
+        const u64 h = QuickKeyHash(current_key);
+        const size_t n = transition_hashes.size();
+        for (size_t i = 0; i < n; ++i) {
+            if (transition_hashes[i] == h && transition_keys[i] == current_key) {
+                GraphicsPipeline* const found = transitions[i];
+                if (i != 0) {
+                    std::swap(transition_hashes[0], transition_hashes[i]);
+                    std::swap(transition_keys[0], transition_keys[i]);
+                    std::swap(transitions[0], transitions[i]);
+                }
+                return found;
+            }
+        }
+        return nullptr;
     }
 
     /// The frame the pipeline cache last handed this pipeline out (evicts long unused ones).
@@ -369,6 +395,7 @@ public:
 
     /// Forgets the transitions, which may point to pipelines the cache evicted.
     void ClearTransitions() noexcept {
+        transition_hashes.clear();
         transition_keys.clear();
         transitions.clear();
     }
@@ -383,7 +410,14 @@ public:
     }
 
     [[nodiscard]] bool IsBuilt() const noexcept {
-        return build->IsBuilt();
+        if (built_cached) {
+            return true;
+        }
+        if (build->IsBuilt()) {
+            built_cached = true;
+            return true;
+        }
+        return false;
     }
 
     /// Builds it on this thread, for a pipeline made with PipelineBuildQueue::owner_builds
@@ -530,6 +564,7 @@ private:
     bool unlend_texel_buffers{};
     bool unlend_images{};
 
+    std::vector<u64> transition_hashes;
     std::vector<GraphicsPipelineCacheKey> transition_keys;
     std::vector<GraphicsPipeline*> transitions;
     VideoCommon::EvictedPointerSlots::Slots mapped_pointers;
@@ -609,6 +644,38 @@ private:
     u64 kept_scale_epoch{};
     bool kept_images_valid{};
 
+    /// 8-bucket x 2-way (16-slot) cache of resolved image/sampler descriptors for ConfigureRender.
+    struct RenderImageCacheEntry {
+        u64 hash{};
+        boost::container::small_vector<u32, 32> handles;
+        bool via_header_index{};
+        u64 frame_tick{};
+        u64 removal_serial{};
+        u64 scale_epoch{};
+        u64 sampling_serial{};
+        const void* image_table{};
+        u64 image_changes{};
+        const void* sampler_table{};
+        u64 sampler_changes{};
+        const void* gpu_memory{};
+        TextureCache::ImageSnapshot image_snapshot;
+        TextureCache::SamplerSnapshot sampler_snapshot;
+        boost::container::small_vector<VideoCommon::ImageViewInOut, 32> views;
+        boost::container::small_vector<DescriptorUpdateEntry, 32> entries;
+        std::array<std::pair<u16, u16>, NUM_STAGES> stage_ranges{};
+        std::array<u32, Shader::Backend::SPIRV::NUM_TEXTURE_AND_IMAGE_SCALING_WORDS> rescaling{};
+        u32 use_tick{};
+        bool valid{};
+    };
+    struct RenderImageCache {
+        static constexpr size_t Buckets = 8;
+        static constexpr size_t Ways = 2;
+        std::array<std::array<RenderImageCacheEntry, Ways>, Buckets> buckets{};
+        u32 tick{};
+        u16 misses{};
+    };
+    std::unique_ptr<RenderImageCache> render_image_cache;
+
     VkDescriptorSetLayout descriptor_set_layout{}; ///< Owned by the PipelineLayoutCache
     DescriptorAllocator descriptor_allocator;
     VkPipelineLayout pipeline_layout{}; ///< Owned by the PipelineLayoutCache
@@ -650,6 +717,12 @@ private:
     vk::PipelineLayout distribution_layout;
     vk::Pipeline distribution_pipeline;
     DescriptorAllocator distribution_allocator;
+    /// Precomputed HandleIsStoragePointer per texture descriptor element (built once in ctor).
+    boost::container::small_vector<u8, 32> texture_is_storage_ptr;
+    std::array<u32, NUM_STAGES> stage_texture_ptr_base{};
+    bool any_texture_is_storage_ptr{false};
+    mutable bool built_cached{false};
+
     std::optional<PipelineBuild> build;
 
     /// EDEN_NX2_FAST_LINK_REPLACE: a low-priority worker builds the whole pipeline (stored as

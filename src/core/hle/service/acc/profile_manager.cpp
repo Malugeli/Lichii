@@ -117,49 +117,6 @@ bool ProfileManager::RemoveProfileAtIndex(std::size_t index) {
     return true;
 }
 
-bool ProfileManager::RemoveProfileAndSave(std::size_t index) {
-    if (index >= MAX_USERS || index >= user_count) {
-        return false;
-    }
-    const auto kept_profiles = profiles;
-    const auto kept_count = user_count;
-    const bool kept_save_needed = is_save_needed;
-    const auto uuid = profiles[index].user_uuid;
-
-    profiles[index] = ProfileInfo{};
-    std::stable_partition(profiles.begin(), profiles.end(),
-                          [](const ProfileInfo& profile) { return profile.user_uuid.IsValid(); });
-    // Both storages: the count follows the profiles, so a replacement can be added at once.
-    --user_count;
-    is_save_needed = true;
-    if (!WriteUserSaveFile()) {
-        profiles = kept_profiles;
-        user_count = kept_count;
-        is_save_needed = kept_save_needed;
-        return false;
-    }
-    if (!IsScratch()) {
-        Common::Nextendo::ClearAccount(uuid);
-    }
-    return true;
-}
-
-bool ProfileManager::CreateNewUserAndSave(UUID uuid, const std::string& username) {
-    const auto kept_profiles = profiles;
-    const auto kept_count = user_count;
-    const bool kept_save_needed = is_save_needed;
-    if (CreateNewUser(uuid, username).IsError()) {
-        return false;
-    }
-    if (!WriteUserSaveFile()) {
-        profiles = kept_profiles;
-        user_count = kept_count;
-        is_save_needed = kept_save_needed;
-        return false;
-    }
-    return true;
-}
-
 void ProfileManager::RemoveAllProfiles()
 {
     user_count = 0;
@@ -493,9 +450,9 @@ void ProfileManager::ParseUserSaveFile() {
     user_save_file_read = user_count > 0;
 }
 
-bool ProfileManager::WriteUserSaveFile() {
+void ProfileManager::WriteUserSaveFile() {
     if (IsScratch() || !is_save_needed) {
-        return true;
+        return;
     }
 
     ProfileDataRaw raw{};
@@ -512,7 +469,7 @@ bool ProfileManager::WriteUserSaveFile() {
 
     const auto raw_path(FS::GetEdenPath(FS::EdenPath::NANDDir) / "system/save/8000000000000010");
     if (FS::IsFile(raw_path) && !FS::RemoveFile(raw_path)) {
-        return false;
+        return;
     }
 
     const auto save_path(FS::GetEdenPath(FS::EdenPath::NANDDir) / ACC_SAVE_AVATORS_BASE_PATH /
@@ -524,16 +481,14 @@ bool ProfileManager::WriteUserSaveFile() {
         LOG_WARNING(Service_ACC, "Failed to create full path of profiles.dat. Create the directory "
                                  "nand/system/save/8000000000000010/su/avators to mitigate this "
                                  "issue.");
-        return false;
+        return;
     }
 
-    // Written whole beside the old file, then swapped in: a failed write leaves the old list.
     auto temporary_path = save_path;
     temporary_path += ".tmp";
     bool written = false;
     {
         FS::IOFile save(temporary_path, FS::FileAccessMode::Write, FS::FileType::BinaryFile);
-        // A buffered write can first fail when it is flushed or closed.
         written = save.IsOpen() && save.SetSize(sizeof(ProfileDataRaw)) &&
                   save.WriteObject(raw) && save.Commit() && save.Close();
     }
@@ -545,11 +500,10 @@ bool ProfileManager::WriteUserSaveFile() {
         LOG_WARNING(Service_ACC, "Failed to write save data to file... No changes to user data "
                                  "made in current session will be saved.");
         void(FS::RemoveFile(temporary_path));
-        return false;
+        return;
     }
 
     is_save_needed = false;
-    return true;
 }
 
 void ProfileManager::ResetUserSaveFile()

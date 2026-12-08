@@ -56,7 +56,6 @@
 #endif
 
 class QtConfig;
-class ControllerNavigation;
 class EmuThread;
 class GameList;
 class GImageInfo;
@@ -90,13 +89,6 @@ class ConfigurePostProcessing;
 enum class GameListOpenTarget;
 enum class DumpRomFSTarget;
 class GameListPlaceholder;
-class QStackedWidget;
-namespace Channel {
-class Home;
-class PauseOverlay;
-class PointerLayer;
-class StyleChooser;
-}
 
 class QtAmiiboSettingsDialog;
 class QtControllerSelectorDialog;
@@ -344,7 +336,6 @@ private:
     bool ConfirmChangeGame();
     bool ConfirmForceLockedExit();
     void RequestGameExit();
-    void UpdateClassicTheme();
     void closeEvent(QCloseEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
     bool eventFilter(QObject* watched, QEvent* event) override;
@@ -450,7 +441,6 @@ private slots:
     bool UsingExclusiveFullscreen();
     void ShowFullscreen();
     void HideFullscreen();
-    void RestoreWindowAfterReset();
     void ToggleWindowMode();
     void ResetWindowSize(u32 width, u32 height);
     void ResetWindowSize720();
@@ -458,58 +448,6 @@ private slots:
     void ResetWindowSize1080();
 
     void SetGameListMode(Settings::GameListMode mode);
-    // Shows the Spotlight, Basic or Channel home screen. Falls back to Basic if one fails.
-    void ApplyLauncherStyle(Settings::LauncherStyle style);
-    void SetHomeInlineEmulation(bool running);
-    void ShowLauncherStyleChooser(bool startup);
-    // The saved home screen, or Spotlight while the other home screens are turned off.
-    static Settings::LauncherStyle SavedLauncherStyle();
-    /// Basic's old window, or back from it: the frame and theme change only at a restart.
-    void OfferRestartForWindowLook();
-    /// The old status bar's buttons (Basic): renderer, GPU accuracy, console mode, filter,
-    /// anti-aliasing and volume, which click to cycle and right-click for the choices.
-    void InitializeClassicStatusBar();
-    void RefreshClassicStatusBar();
-
-public:
-    /// Set when the user chose to restart Lichii; main() starts it again once this one has closed.
-    static inline bool restart_requested = false;
-
-private:
-    // F11 and Esc on the home screens, while no game runs or one is suspended.
-    bool HomeOwnsFullscreen() const;
-    bool HomeLooksFullscreen() const;
-    void SetHomeFullscreen(bool fullscreen);
-    // Tells the pointer layer whether a game runs; pointers never read input during play.
-    void UpdatePointerState();
-    // Channel's "Game paused" overlay, suspended game and logo button.
-    void PollGuideButton();
-    void OnGuideButton();
-    void OpenPauseOverlay();
-    void OnPauseFrame(quint64 request, bool invert_y);
-    void ShowPauseOverlay();
-    void ResumeFromPause();
-    void SuspendToHome();
-    void ResumeSuspended();
-    void CloseChannelGame();
-    // Saves the config with the player's own Mute while a suspended game is muted by Lichii.
-    void SaveConfigKeepingMute();
-    // Turns Mute off: the player's own, while a suspended game is muted by Lichii.
-    void Unmute();
-    // The open game is on its way out (Stop, Close game, closing Lichii): it can't be resumed,
-    // suspended or switched from any more.
-    bool GameExiting() const;
-    // A game holding its exit lock: asks as Stop does, unless Confirm before stopping is Never.
-    bool ConfirmLockedExit();
-    void LaunchFromChannel(const QString& path, u64 program_id);
-    // Says why the game at path can't start now, as BootGame would, if something holds it back.
-    bool BootHeldBack(const QString& path);
-    // The icon went into the game file but its animation for the Channel tiles couldn't be saved.
-    QString MovingIconLost() const;
-    void OpenChannelDiscord();
-    void ResumeWhenButtonsReleased();
-    void ShowGuideButtonTip();
-    void SetChannelGameState(int state);
     void SetGridView();
     void SetTreeView();
     void SetCarouselView();
@@ -569,17 +507,13 @@ private:
     /// Whether the game file may be rewritten now: not while its game runs or another job does.
     bool CanRewriteArchive(const std::string& game_path, const QString& title);
     /// Writes the edit into the NUP behind the progress card; the original is replaced only when
-    /// the new file is complete. on_success runs once the NUP holds the edit: `written` is false
-    /// when it held it already, so nothing was written.
+    /// the new file is complete.
     void WriteNupMetadata(const std::string& game_path, FileSys::Nup::MetadataEdit edit,
                           const QString& title, const QPixmap& icon,
-                          std::function<void(bool written)> on_success = {});
+                          std::function<void()> on_success = {});
     /// An icon picked in Game Settings goes into the NUP or NX file; edit opens the file's editor.
-    /// moving_icon, if set, replaces the Channel tiles' moving icon once the NUP holds the icon
-    /// (written now, or already there).
     void WriteArchiveFromSettings(u64 title_id, const std::string& game_path,
-                                  const std::optional<QByteArray>& icon,
-                                  const std::optional<QString>& moving_icon, bool edit);
+                                  const std::optional<QByteArray>& icon, bool edit);
     void OnGameListNxTool(const std::string& game_path, void (NxTools::*tool)(const std::string&));
     void OnGameListEditNxMetadata(const std::string& game_path);
     bool CanWriteNxMetadata();
@@ -597,9 +531,6 @@ private:
     void UpdateFrameGenButton();
 
     void UpdateVolumeUI();
-    // The player's own Mute, which Lichii's mute of a suspended game leaves alone.
-    bool PlayerMuted() const;
-    void SetPlayerMuted(bool muted);
     void UpdateStatusBar();
     void UpdateOnlineSpeedLock();
     void ToggleInGameMenu();
@@ -669,52 +600,6 @@ private:
     GRenderWindow* render_window = nullptr;
     GameList* game_list = nullptr;
     Spotlight::Launcher* launcher = nullptr;
-    QStackedWidget* home_stack = nullptr;
-    QWidget* basic_page = nullptr;
-    Channel::Home* channel_home = nullptr;
-    bool open_controls_next = false; // The next settings dialog opens on Controls.
-    Channel::PointerLayer* pointer_layer = nullptr;
-    QPointer<Channel::StyleChooser> style_chooser;
-    bool game_suspended = false;
-    bool game_paused = false; // Paused by the user, not by loading or a focus change.
-    int channel_game_state = 0; // Channel::GameState::State
-    QTimer guide_timer;
-    QTimer resume_timer;
-    qint64 resume_wait_start = 0;
-    bool guide_was_down = false;
-    qint64 chord_since = -1;
-    bool chord_fired = false;
-    QPointer<Channel::PauseOverlay> pause_overlay;
-    QImage paused_frame;
-    // The renderer writes the frame for paused_frame here (see OpenPauseOverlay()).
-    QImage pause_frame_buffer;
-    quint64 pause_frame_request = 0;
-    QTimer pause_frame_wait;
-    // A pause frame's callback runs on a thread of the renderer's and can come after this window
-    // is gone: it reaches the window only through this (see OpenPauseOverlay()).
-    struct PauseFrameTarget;
-    std::shared_ptr<PauseFrameTarget> pause_frame_target;
-    bool audio_muted_before_suspend = false;
-    // Settings is open over a suspended game and shows the player's own Mute in the setting itself
-    // (see OnConfigure()).
-    bool mute_exposed = false;
-    // Reset to Defaults ran while a game was suspended: the game keeps its window, and the window
-    // size, Single Window Mode and fullscreen read then are applied once it closes (see
-    // RestoreUIState()).
-    bool window_mode_pending = false;
-    Settings::LauncherStyle active_launcher_style{Settings::LauncherStyle::Spotlight};
-    // A home screen chosen while the window is open that needs the other window (Basic's old
-    // window, or the Lichii window for the rest): it is shown after a restart, since the
-    // library and its filter bar are built for the window when Lichii starts.
-    std::optional<Settings::LauncherStyle> restart_style;
-    bool home_library_available = false;
-    // Set once the configured NAND's users are loaded at startup.
-    bool profiles_ready = false;
-    // The main window made fullscreen on a home screen (F11 with no game), and whether to make it
-    // fullscreen again when the game that ended it stops.
-    bool home_fullscreen = false;
-    bool home_fullscreen_after_game = false;
-    QByteArray home_geometry;
     Spotlight::RunningTitleBar* running_title_bar = nullptr;
     LoadingScreen* loading_screen = nullptr;
     QTimer shutdown_timer;
@@ -780,16 +665,6 @@ private:
     double frame_gen_fps = 0.0;
     QElapsedTimer frame_gen_fps_timer;
     QAbstractSlider* volume_slider = nullptr;
-    struct ClassicStatus {
-        QPushButton* renderer;
-        QPushButton* gpu;
-        QPushButton* dock;
-        QPushButton* filter;
-        QPushButton* aa;
-        QPushButton* volume;
-        QLabel* message;
-    };
-    std::unique_ptr<ClassicStatus> classic_status;
     QTimer status_bar_update_timer;
 
     // Stores what suffix to add to the FPS counter, e.g. Unlocked.
@@ -832,9 +707,6 @@ private:
 
     QAction* actions_recent_files[max_recent_files_item];
 
-    // The platform's icon theme search paths, for the Basic window's classic light theme.
-    QStringList default_theme_paths;
-
     HotkeyRegistry hotkey_registry;
 
     QTranslator translator;
@@ -852,7 +724,6 @@ private:
     bool nx_metadata_write_in_progress = false;
     /// The game whose local artwork goes once its icon is written into its NX archive.
     u64 nx_artwork_title_id{};
-    std::optional<QString> nx_artwork_moving_icon; // Its moving icon, set with it.
     std::string nup_source_path;
 
     // Last game booted, used for multi-process apps

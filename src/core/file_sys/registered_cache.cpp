@@ -881,19 +881,19 @@ InstallResult RegisteredCache::InstallEntry(const NSP& nsp, bool overwrite_if_ex
     return overwritten ? InstallResult::OverwriteExisting : InstallResult::Success;
 }
 
-InstallResult RegisteredCache::InstallMeta(const NSP& nsp, const NCA& meta,
+InstallResult RegisteredCache::InstallMeta(const NSP& nsp, const NCA& meta_nca,
                                            bool overwrite_if_exists, const VfsCopyFunction& copy) {
-    const auto meta_id_raw = meta.GetName().substr(0, 32);
+    const auto meta_id_raw = meta_nca.GetName().substr(0, 32);
     const auto meta_id_data = Common::HexStringToArray<16>(meta_id_raw);
 
-    if (meta.GetSubdirectories().empty()) {
+    if (meta_nca.GetSubdirectories().empty()) {
         LOG_ERROR(Loader,
                   "The file you are attempting to install does not contain a section0 within the "
                   "metadata NCA and is therefore malformed. Verify that the file is valid.");
         return InstallResult::ErrorMetaFailed;
     }
 
-    const auto section0 = meta.GetSubdirectories()[0];
+    const auto section0 = meta_nca.GetSubdirectories()[0];
 
     if (section0->GetFiles().empty()) {
         LOG_ERROR(Loader,
@@ -915,7 +915,7 @@ InstallResult RegisteredCache::InstallMeta(const NSP& nsp, const NCA& meta,
     const auto result = RemoveExistingEntry(title_id);
 
     // Install Metadata File
-    const auto meta_result = RawInstallNCA(meta, copy, overwrite_if_exists, meta_id_data);
+    const auto meta_result = RawInstallNCA(meta_nca, copy, overwrite_if_exists, meta_id_data);
     if (meta_result != InstallResult::Success) {
         return meta_result;
     }

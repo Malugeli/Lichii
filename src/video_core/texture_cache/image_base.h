@@ -174,17 +174,20 @@ struct ImageBase {
     /// (render pass, clear, copy, alias copy) and an upload from guest memory clear them.
     u32 storage_written_levels = 0;
     size_t lru_index = SIZE_MAX;
+    u64 last_lru_tick = ~u64{0};
 
     std::array<u32, MAX_MIP_LEVELS> mip_level_offsets{};
 
-    std::vector<ImageViewInfo> image_view_infos;
-    std::vector<ImageViewId> image_view_ids;
+    boost::container::small_vector<ImageViewInfo, 4> image_view_infos;
+    boost::container::small_vector<ImageViewId, 4> image_view_ids;
+    boost::container::small_vector<ImageViewInfo, 4> alternate_image_view_infos;
+    boost::container::small_vector<ImageViewId, 4> alternate_image_view_ids;
 
     boost::container::small_vector<u32, 16> slice_offsets;
     boost::container::small_vector<SubresourceBase, 16> slice_subresources;
 
-    std::vector<AliasedImage> aliased_images;
-    std::vector<ImageId> overlapping_images;
+    boost::container::small_vector<AliasedImage, 2> aliased_images;
+    boost::container::small_vector<ImageId, 2> overlapping_images;
     ImageMapId map_view_id{};
 };
 

@@ -282,35 +282,6 @@ add_executable(lichii
     spotlight/dither.cpp spotlight/dither.h
     spotlight/hero_art.cpp spotlight/hero_art.h
     spotlight/launcher.cpp spotlight/launcher.h
-    channel/channel_theme.h
-    channel/controllers_page.cpp channel/controllers_page.h
-    channel/users_page.cpp channel/users_page.h
-    channel/pickers.cpp channel/pickers.h
-    channel/intro.cpp channel/intro.h
-    channel/motion.h
-    channel/music.cpp channel/music.h
-    channel/canvas.h
-    channel/players.h
-    channel/game_state.h
-    channel/grid_math.h
-    channel/order.h
-    channel/own_sticks.cpp channel/own_sticks.h
-    channel/path_case.h
-    channel/dialog_keys.h
-    channel/channel_art.cpp
-    channel/channel_art.h
-    channel/pad_reader.cpp
-    channel/pad_reader.h
-    channel/sounds.cpp
-    channel/sounds.h
-    channel/home.cpp channel/home.h
-    channel/host_checks.cpp channel/host_checks.h
-    channel/launcher_style.h
-    channel/pause_overlay.cpp channel/pause_overlay.h
-    channel/pointer_layer.cpp channel/pointer_layer.h
-    channel/pointer_math.h
-    channel/restart_args.h
-    channel/style_chooser.cpp channel/style_chooser.h
     spotlight/library_header.cpp spotlight/library_header.h
     spotlight/menu.cpp spotlight/menu.h
     spotlight/notice.cpp spotlight/notice.h

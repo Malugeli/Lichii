@@ -980,13 +980,6 @@ std::unique_ptr<ComboboxTranslationMap> ComboboxEnumeration(QObject* parent) {
                               PAIR(GameListMode, GridView, tr("Grid View")),
                           }});
 
-    translations->insert({Settings::EnumMetadata<Settings::LauncherStyle>::Index(),
-                          {
-                              PAIR(LauncherStyle, Classic, tr("Basic")),
-                              PAIR(LauncherStyle, Spotlight, tr("Lichii")),
-                              PAIR(LauncherStyle, Channel, tr("Channel")),
-                          }});
-
 #undef PAIR
 #undef CTX_PAIR
 

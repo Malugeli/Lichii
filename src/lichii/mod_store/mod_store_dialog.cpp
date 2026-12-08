@@ -2363,7 +2363,7 @@ private:
         layout->addWidget(buttons);
         connect(buttons, &QDialogButtonBox::accepted, &chooser, &QDialog::accept);
         connect(buttons, &QDialogButtonBox::rejected, &chooser, &QDialog::reject);
-        const auto refresh = [&] {
+        const auto refresh_selection = [&] {
             QString clash;
             bool any = false;
             for (qsizetype i = 0; i < boxes.size(); ++i) {
@@ -2380,9 +2380,9 @@ private:
             accept->setEnabled(any && clash.isEmpty());
         };
         for (auto* box : boxes) {
-            connect(box, &QCheckBox::toggled, &chooser, refresh);
+            connect(box, &QCheckBox::toggled, &chooser, refresh_selection);
         }
-        refresh();
+        refresh_selection();
         chooser.resize(520, chooser.sizeHint().height());
         if (chooser.exec() != QDialog::Accepted) {
             return std::nullopt;

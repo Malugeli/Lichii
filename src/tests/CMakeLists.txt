@@ -230,6 +230,7 @@ add_executable(tests
     common/range_set_subtract.cpp
     video_core/uniform_cache_history.cpp
     video_core/x8d24_conversion.cpp
+    video_core/vulkan_depth_stencil_download.cpp
     video_core/ampere_ported_half_compare.cpp
     video_core/ampere_geometry_capture.cpp
     video_core/ampere_geometry_exit.cpp
@@ -443,6 +444,22 @@ if (TARGET dynarmic::dynarmic)
         core/jit_ordered_loads.cpp core/jit_round_int.cpp core/jit_vector_round_int16.cpp
         core/window_trace.cpp)
     target_link_libraries(tests PRIVATE dynarmic::dynarmic)
+
+    # The shared code cache is x64 only.
+    if (ARCHITECTURE_x86_64)
+        target_sources(tests PRIVATE core/jit_shared_cache.cpp)
+        if (DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT)
+            set_property(SOURCE core/jit_shared_cache.cpp APPEND PROPERTY
+                COMPILE_DEFINITIONS DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT)
+        endif()
+
+        # The shared code cache test on its own for ThreadSanitizer: configure a separate build with
+        # -DCMAKE_C_FLAGS=-fsanitize=thread -DCMAKE_CXX_FLAGS=-fsanitize=thread (dynarmic must be
+        # instrumented too), then build and run jit_shared_cache_tests.
+        add_executable(jit_shared_cache_tests EXCLUDE_FROM_ALL core/jit_shared_cache.cpp)
+        target_link_libraries(jit_shared_cache_tests PRIVATE common dynarmic::dynarmic
+            Catch2::Catch2WithMain Threads::Threads)
+    endif()
 endif()
 
 target_compile_definitions(tests PRIVATE
@@ -664,19 +681,3 @@ if (NOT MSVC)
         $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-unused-parameter>
         $<$<COMPILE_LANGUAGE:C,CXX>:-Wno-missing-field-initializers>)
 endif()
-
-# Pure rules of the Channel home screen (no Qt, no core), kept quick to build.
-add_executable(channel_tests
-    channel/game_state.cpp
-    channel/grid_math.cpp
-    channel/launcher_style.cpp
-    channel/order.cpp
-    channel/path_case.cpp
-    channel/players.cpp
-    channel/pointer_math.cpp
-    channel/restart_args.cpp
-)
-target_include_directories(channel_tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
-target_link_libraries(channel_tests PRIVATE Catch2::Catch2WithMain)
-target_compile_features(channel_tests PRIVATE cxx_std_20)
-add_test(NAME channel_tests COMMAND channel_tests)

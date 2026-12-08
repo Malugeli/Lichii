@@ -411,14 +411,9 @@ void EmulatedController::ReloadInput() {
     ReloadInputLocked();
 }
 
-u64 EmulatedController::GetInputGeneration() const {
-    return input_generation.load();
-}
-
 void EmulatedController::ReloadInputLocked() {
     // If you load any device here add the equivalent to the UnloadInput() function
     LoadDevices();
-    ++input_generation;
     for (std::size_t index = 0; index < button_devices.size(); ++index) {
         if (!button_devices[index]) {
             continue;

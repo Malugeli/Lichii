@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "video_core/buffer_cache/buffer_cache_base.h"
+#include "video_core/gpu_split.h"
 #include "video_core/nx2_async_readback.h"
 #include "video_core/nx2_perf.h"
 #include "video_core/nx2_profile.h"
@@ -152,9 +153,104 @@ Buffer::Buffer(BufferCacheRuntime& runtime_, DAddr cpu_addr_, u64 size_bytes_,
     }
 }
 
+Buffer::~Buffer() noexcept {
+    if (has_usage_tracking && runtime != nullptr) {
+        runtime->UnlinkUsageTracked(*this);
+    }
+}
+
+Buffer::Buffer(Buffer&& other) noexcept
+    : VideoCommon::BufferBase(std::move(other)), device{other.device}, runtime{other.runtime},
+      arena{other.arena}, buffer{std::move(other.buffer)}, views{std::move(other.views)},
+      tracker{std::move(other.tracker)}, prev_tracker{std::move(other.prev_tracker)},
+      device_address{other.device_address}, last_usage_tick{other.last_usage_tick},
+      prev_usage_tick{other.prev_usage_tick}, usage_prev{other.usage_prev},
+      usage_next{other.usage_next}, is_null{other.is_null},
+      sparse_compatible{other.sparse_compatible}, has_usage_tracking{other.has_usage_tracking} {
+    if (has_usage_tracking && runtime != nullptr) {
+        runtime->RelinkUsageTracked(other, *this);
+    }
+    other.runtime = nullptr;
+    other.usage_prev = nullptr;
+    other.usage_next = nullptr;
+    other.has_usage_tracking = false;
+}
+
+Buffer& Buffer::operator=(Buffer&& other) noexcept {
+    if (this == &other) {
+        return *this;
+    }
+    if (has_usage_tracking && runtime != nullptr) {
+        runtime->UnlinkUsageTracked(*this);
+    }
+    VideoCommon::BufferBase::operator=(std::move(other));
+    device = other.device;
+    runtime = other.runtime;
+    arena = other.arena;
+    buffer = std::move(other.buffer);
+    views = std::move(other.views);
+    tracker = std::move(other.tracker);
+    prev_tracker = std::move(other.prev_tracker);
+    device_address = other.device_address;
+    last_usage_tick = other.last_usage_tick;
+    prev_usage_tick = other.prev_usage_tick;
+    usage_prev = other.usage_prev;
+    usage_next = other.usage_next;
+    is_null = other.is_null;
+    sparse_compatible = other.sparse_compatible;
+    has_usage_tracking = other.has_usage_tracking;
+    if (has_usage_tracking && runtime != nullptr) {
+        runtime->RelinkUsageTracked(other, *this);
+    }
+    other.runtime = nullptr;
+    other.usage_prev = nullptr;
+    other.usage_next = nullptr;
+    other.has_usage_tracking = false;
+    return *this;
+}
+
 void Buffer::MarkUsage(u64 offset, u64 size) noexcept {
+    const u64 now = arena->Now();
+    if (last_usage_tick != 0 && last_usage_tick != now) {
+        if (arena->IsFree(last_usage_tick)) {
+            tracker.Reset();
+            if (prev_usage_tick != 0) {
+                prev_tracker.Reset();
+                prev_usage_tick = 0;
+            }
+        } else {
+            if (prev_usage_tick != 0 && arena->IsFree(prev_usage_tick)) {
+                prev_tracker.Reset();
+                prev_usage_tick = 0;
+            }
+            if (prev_usage_tick == 0) {
+                prev_tracker.EnsureSize((std::max<size_t>)(SizeBytes(), 4096));
+                std::swap(tracker, prev_tracker);
+                prev_usage_tick = last_usage_tick;
+            }
+        }
+    }
     tracker.Track(offset, size);
-    last_usage_tick = arena->Now();
+    last_usage_tick = now;
+    if (!has_usage_tracking) {
+        has_usage_tracking = true;
+        if (runtime != nullptr) {
+            runtime->LinkUsageTracked(*this);
+        }
+    }
+}
+
+void Buffer::ResetUsageTracking() noexcept {
+    tracker.Reset();
+    prev_tracker.Reset();
+    last_usage_tick = 0;
+    prev_usage_tick = 0;
+    if (has_usage_tracking) {
+        if (runtime != nullptr) {
+            runtime->UnlinkUsageTracked(*this);
+        }
+        has_usage_tracking = false;
+    }
 }
 
 Buffer::TexelView Buffer::View(VkDeviceSize offset, VkDeviceSize size, VkFormat format) {
@@ -214,9 +310,15 @@ public:
 
     virtual ~QuadIndexBuffer() = default;
 
+    [[nodiscard]] bool HasCapacity(u32 required_indices) const noexcept {
+        return buffer && required_indices <= num_indices;
+    }
+
     void UpdateBuffer(u32 num_indices_) {
-        while (!retired_buffers.empty() && scheduler.IsFree(retired_buffers.front().first)) {
-            retired_buffers.erase(retired_buffers.begin());
+        if (VideoCommon::GpuSplit::OwnsScheduler()) {
+            while (!retired_buffers.empty() && scheduler.IsFree(retired_buffers.front().first)) {
+                retired_buffers.erase(retired_buffers.begin());
+            }
         }
         if (num_indices_ <= num_indices) {
             return;
@@ -432,6 +534,51 @@ BufferCacheRuntime::BufferCacheRuntime(const Device& device_, MemoryAllocator& m
         device_, memory_allocator_, scheduler_, staging_pool_, arena);
 }
 
+BufferCacheRuntime::~BufferCacheRuntime() noexcept {
+    Buffer* current = usage_tracked_head;
+    while (current != nullptr) {
+        Buffer* const next = current->usage_next;
+        current->usage_prev = nullptr;
+        current->usage_next = nullptr;
+        current->has_usage_tracking = false;
+        current = next;
+    }
+    usage_tracked_head = nullptr;
+}
+
+void BufferCacheRuntime::LinkUsageTracked(Buffer& buffer) noexcept {
+    buffer.usage_prev = nullptr;
+    buffer.usage_next = usage_tracked_head;
+    if (usage_tracked_head != nullptr) {
+        usage_tracked_head->usage_prev = &buffer;
+    }
+    usage_tracked_head = &buffer;
+}
+
+void BufferCacheRuntime::UnlinkUsageTracked(Buffer& buffer) noexcept {
+    if (buffer.usage_prev != nullptr) {
+        buffer.usage_prev->usage_next = buffer.usage_next;
+    } else if (usage_tracked_head == &buffer) {
+        usage_tracked_head = buffer.usage_next;
+    }
+    if (buffer.usage_next != nullptr) {
+        buffer.usage_next->usage_prev = buffer.usage_prev;
+    }
+    buffer.usage_prev = nullptr;
+    buffer.usage_next = nullptr;
+}
+
+void BufferCacheRuntime::RelinkUsageTracked(Buffer& old_buffer, Buffer& new_buffer) noexcept {
+    if (new_buffer.usage_prev != nullptr) {
+        new_buffer.usage_prev->usage_next = &new_buffer;
+    } else if (usage_tracked_head == &old_buffer) {
+        usage_tracked_head = &new_buffer;
+    }
+    if (new_buffer.usage_next != nullptr) {
+        new_buffer.usage_next->usage_prev = &new_buffer;
+    }
+}
+
 u32 BufferCacheRuntime::SetVertexRepackLayout(const Tegra::Engines::Maxwell3D::Regs& regs,
                                             bool dynamic_input) {
     const u32 old_mask = vertex_repack_mask;
@@ -539,7 +686,7 @@ u64 BufferCacheRuntime::GetMaxStorageBufferRange() const {
     return device.GetMaxStorageBufferRange();
 }
 
-void BufferCacheRuntime::TickFrame(Common::SlotVector<Buffer>& slot_buffers) noexcept {
+void BufferCacheRuntime::TickFrame([[maybe_unused]] Common::SlotVector<Buffer>& slot_buffers) noexcept {
     const u64 tick = scheduler.CurrentTick();
     const u64 completed_tick = master_semaphore.KnownGpuTick();
     multi_range_buffers.TickFrame(scheduler, tick, completed_tick);
@@ -556,10 +703,15 @@ void BufferCacheRuntime::TickFrame(Common::SlotVector<Buffer>& slot_buffers) noe
     if (upload_pool) {
         upload_pool->TickFrame();
     }
-    for (auto it = slot_buffers.begin(); it != slot_buffers.end(); it++) {
-        if (arena.IsFree(it->LastUsageTick())) {
-            it->ResetUsageTracking();
+    for (Buffer* current = usage_tracked_head; current != nullptr;) {
+        Buffer* const next = current->usage_next;
+        if (current->PrevUsageTick() != 0 && arena.IsFree(current->PrevUsageTick())) {
+            current->ResetPrevUsageTracking();
         }
+        if (current->LastUsageTick() == 0 || arena.IsFree(current->LastUsageTick())) {
+            current->ResetUsageTracking();
+        }
+        current = next;
     }
 }
 
@@ -598,7 +750,7 @@ void BufferCacheRuntime::WaitSubmittedTick(u64 tick) {
     // back for it rather than waiting for the back's next submission. If the back has stopped,
     // nothing else uses the scheduler and Wait submits it.
     if (!scheduler.IsSubmitted(tick) && VideoCommon::GpuSplit::Get().Active() &&
-        !VideoCommon::GpuSplit::OnBackThread()) {
+        !VideoCommon::GpuSplit::OwnsScheduler()) {
         VideoCommon::Nx2Profile::Scope scope{VideoCommon::Nx2Profile::Zone::ListSubmitWait};
         if (!scheduler.WaitSubmitted(tick)) {
             scheduler.Wait(tick);
@@ -628,6 +780,18 @@ u64 BufferCacheRuntime::SubmitForHostRead() {
     return scheduler.Flush();
 }
 
+u64 BufferCacheRuntime::SubmitUnlentHostRead() {
+    return scheduler.Flush();
+}
+
+u64 BufferCacheRuntime::QueueUnlentHostRead() {
+    const u64 tick = scheduler.CurrentTick();
+    if (!scheduler.DeferFlush()) {
+        scheduler.Flush();
+    }
+    return tick;
+}
+
 u64 BufferCacheRuntime::QueueForHostRead() {
     const BufferArena::ImmediateScope immediate{arena};
     arena.OutsideRenderPass();
@@ -648,7 +812,7 @@ void BufferCacheRuntime::WaitForHostRead(u64 tick) {
     // A queued tick may not be submitted yet. Only the split's back submits: other threads ask it
     // to, as for fences (InnerFence::Wait). On the back, and once it has stopped, Wait submits it.
     if (!scheduler.IsSubmitted(tick) && VideoCommon::GpuSplit::Get().Active() &&
-        !VideoCommon::GpuSplit::OnBackThread() && scheduler.WaitSubmitted(tick)) {
+        !VideoCommon::GpuSplit::OwnsScheduler() && scheduler.WaitSubmitted(tick)) {
         master.Wait(tick);
     } else {
         scheduler.Wait(tick);
@@ -675,16 +839,51 @@ bool BufferCacheRuntime::CanReorderUpload(Buffer& buffer,
     if (Settings::values.disable_buffer_reorder) {
         return false;
     }
-    bool reorder = std::ranges::all_of(copies, [&](const VideoCommon::BufferCopy& copy) {
-        return !buffer.IsRegionUsed(copy.dst_offset, copy.size);
-    });
-    if (!reorder) {
+    // Reordering to the upload command buffer only avoids ending an active render pass.
+    // Outside a render pass, keeping uploads in the in-order batch avoids splitting batches,
+    // opening the upload command buffer, and polling timeline semaphores.
+    if (!BufferArena::Collecting() && !scheduler.HasActiveRenderPassNoJoin()) {
+        for (const VideoCommon::BufferCopy& copy : copies) {
+            buffer.MarkUsage(copy.dst_offset, copy.size);
+        }
+        return false;
+    }
+    if (buffer.PrevUsageTick() != 0 && arena.IsFree(buffer.PrevUsageTick())) {
+        buffer.ResetPrevUsageTracking();
+    }
+    bool curr_used = false;
+    bool prev_used = false;
+    for (const VideoCommon::BufferCopy& copy : copies) {
+        if (!curr_used && buffer.IsCurrRegionUsed(copy.dst_offset, copy.size)) {
+            curr_used = true;
+            break;
+        }
+        if (!prev_used && buffer.IsPrevRegionUsed(copy.dst_offset, copy.size)) {
+            prev_used = true;
+        }
+    }
+    bool reorder = !curr_used && !prev_used;
+    bool refreshed_semaphore = false;
+    if (!reorder && !curr_used && prev_used) {
+        const auto prev_tick = arena.TickOf(buffer.PrevUsageTick());
+        if (prev_tick) {
+            refreshed_semaphore = true;
+            if (IsFreeNow(*prev_tick)) {
+                buffer.ResetPrevUsageTracking();
+                reorder = true;
+            }
+        }
+    }
+    if (!reorder && !refreshed_semaphore) {
         // Only work whose submission has finished used the buffer: nothing in flight reads the
         // regions, so the upload may still go to the upload command buffer and leave the render
         // pass open. A use in the open command buffer carries its current tick, which is never
         // finished.
         const auto tick = arena.TickOf(buffer.LastUsageTick());
-        reorder = tick && IsFreeNow(*tick);
+        if (tick && IsFreeNow(*tick)) {
+            buffer.ResetUsageTracking();
+            reorder = true;
+        }
     }
     // Whichever buffer the upload goes to, stamp its regions: a later upload to them stays in
     // order behind it, since the upload command buffer has no barrier between its copies and the
@@ -762,6 +961,42 @@ void BufferCacheRuntime::CopyListPageBatch(std::vector<VideoCommon::Nx2ListPageC
     }
     Scheduler::CountCopy(records.size() - superseded, location);
     VideoCommon::Nx2Profile::Add(VideoCommon::Nx2Profile::Counter::ListCopiesSuperseded, superseded);
+}
+
+void BufferCacheRuntime::RecordListPageCopiesDirect(
+    std::span<const VideoCommon::Nx2ListPageCopy<VkBuffer>> copies,
+    std::source_location location) {
+    if (copies.empty()) {
+        return;
+    }
+    boost::container::small_vector<VideoCommon::Nx2ListPageCopy<VkBuffer>, 4> batch(copies.begin(),
+                                                                                    copies.end());
+    const size_t count = batch.size();
+    scheduler.RequestOutsideRenderPassOperationContext(location);
+    scheduler.Record([batch = std::move(batch)](vk::CommandBuffer cmdbuf) {
+        constexpr VkMemoryBarrier pre_barrier{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .pNext = nullptr,
+            .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+        };
+        constexpr VkMemoryBarrier post_barrier{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .pNext = nullptr,
+            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask =
+                VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT,
+        };
+        cmdbuf.PipelineBarrier(vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
+                               VK_PIPELINE_STAGE_TRANSFER_BIT, 0, pre_barrier);
+        for (const auto& copy : batch) {
+            const VkBufferCopy region = MakeBufferCopy(copy.region);
+            cmdbuf.CopyBuffer(copy.src, copy.dst, region);
+        }
+        cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                               vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER_HOST, 0, post_barrier);
+    }, location);
+    Scheduler::CountCopy(count, location);
 }
 
 void BufferCacheRuntime::PostCopyBarrier() {
@@ -860,6 +1095,17 @@ void BufferCacheRuntime::BindQuadIndexBuffer(PrimitiveTopology topology, u32 fir
         quad_strip_index_buffer->UpdateBuffer(first + count);
         quad_strip_index_buffer->BindBuffer(first);
     }
+}
+
+bool BufferCacheRuntime::HasQuadIndexCapacity(PrimitiveTopology topology,
+                                              u32 required_indices) const noexcept {
+    if (topology == PrimitiveTopology::Quads) {
+        return quad_array_index_buffer && quad_array_index_buffer->HasCapacity(required_indices);
+    }
+    if (topology == PrimitiveTopology::QuadStrip) {
+        return quad_strip_index_buffer && quad_strip_index_buffer->HasCapacity(required_indices);
+    }
+    return false;
 }
 
 void BufferCacheRuntime::BindVertexBuffer(u32 index, VkBuffer buffer, u32 offset, u32 size, u32 stride) {

@@ -25,11 +25,6 @@ namespace Service::AM {
 
 class WindowSystem;
 
-// Lets the frontend use the controller's HOME button for its own pause menu. While taken, the
-// emulated console ignores it; the frontend can still send HOME on purpose (PressHomeButton).
-void SetHomeButtonTakenByFrontend(bool taken);
-[[nodiscard]] bool IsHomeButtonTakenByFrontend();
-
 class ButtonPoller {
 public:
     explicit ButtonPoller(Core::System& system, WindowSystem& window_system);

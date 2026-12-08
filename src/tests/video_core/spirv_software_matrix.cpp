@@ -661,6 +661,22 @@ TEST_CASE("Cooperative HMMA replaces the K16 software helper", "[video_core][ten
     }
 }
 
+TEST_CASE("Cooperative HMMA replaces the K8 software helper", "[video_core][tensor][ampere]") {
+    TensorProgram fixture{2, 8};
+    fixture.profile.support_cooperative_hmma = true;
+    fixture.profile.has_broken_spirv_subgroup_shuffle = true;
+    const auto code = fixture.Emit("cooperative-k8");
+    REQUIRE(HasCapability(code, CAPABILITY_COOPERATIVE_MATRIX));
+    REQUIRE(HasCapability(code, CAPABILITY_FLOAT16));
+    RequireVulkanMemoryModel(code);
+    REQUIRE(fixture.program.info.uses_cooperative_matrix);
+    RequireHmmaMatrixTypes(code);
+    REQUIRE(Instructions(code, OP_COOPERATIVE_MATRIX_MUL_ADD).size() == 2);
+    REQUIRE(Instructions(code, 246).empty()); // OpLoopMerge
+    REQUIRE(Instructions(code, 57).empty());  // OpFunctionCall
+    REQUIRE(Instructions(code, 345).empty()); // OpGroupNonUniformShuffle
+}
+
 TEST_CASE("Cooperative HMMA keeps barriers valid under the Vulkan memory model",
           "[video_core][tensor][ampere]") {
     for (const u32 version : {0x00010400U, 0x00010600U}) {
@@ -783,11 +799,6 @@ TEST_CASE("Cooperative HMMA falls back to the software helper", "[video_core][te
     };
     SECTION("unsupported by the device") {
         TensorProgram fixture{1, 16};
-        require_software(fixture);
-    }
-    SECTION("the K8 form") {
-        TensorProgram fixture{1, 8};
-        fixture.profile.support_cooperative_hmma = true;
         require_software(fixture);
     }
     SECTION("a workgroup that leaves a warp unfilled") {

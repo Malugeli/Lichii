@@ -273,10 +273,6 @@ public:
     /// Reload all input devices
     void ReloadInput();
 
-    /// Counts the times the input devices were made again (ReloadInput, ReloadFromSettings, a new
-    /// param). A device made again starts idle: a stick's toggled modifier is off. Any thread.
-    u64 GetInputGeneration() const;
-
     /// Overrides current mapped devices with the stored configuration and reloads all input devices
     void ReloadFromSettings();
 
@@ -624,7 +620,6 @@ private:
     f32 motion_sensitivity{Core::HID::MotionInput::IsAtRestStandard};
     u32 turbo_button_state{0};
     std::size_t nfc_handles{0};
-    std::atomic<u64> input_generation{0};
     std::array<VibrationValue, 2> last_vibration_value{DEFAULT_VIBRATION_VALUE,
                                                        DEFAULT_VIBRATION_VALUE};
     std::array<std::chrono::steady_clock::time_point, 2> last_vibration_timepoint{};

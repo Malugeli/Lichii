@@ -4,7 +4,6 @@
 #pragma once
 
 #include <QImage>
-#include <QPersistentModelIndex>
 #include <QPixmap>
 #include <QThreadPool>
 #include <QVariantAnimation>
@@ -54,10 +53,6 @@ public:
     void SetLibraryAvailable(bool available);
     void SetInlineEmulation(bool running);
     void SetInlineFullscreen(bool fullscreen);
-    // Takes the game list and placeholder back after another home screen borrowed them.
-    void AttachLibrary();
-    // Keeps the menu bar shown, for the Basic home screen.
-    void SetMenuBarForced(bool forced);
 
 signals:
     void RescanRequested();
@@ -90,8 +85,6 @@ private:
     LibraryHeader* library;
     QStackedLayout* library_stack;
     QWidget* edges = nullptr;
-    QWidget* placeholder;
-    bool menu_forced = false;
     QAction* pin_menu;
     bool library_available = false;
     bool showing_game = false;
@@ -115,11 +108,6 @@ private:
     u64 art_id = 0;
     qint64 art_key = 0;
     QVariantAnimation fade;
-    // While hidden behind another home screen the launcher doesn't follow the selection (no art is
-    // loaded for it); it catches up when it shows.
-    bool selection_pending = false;
-    QPersistentModelIndex pending_game;
-    int pending_count = 0;
 };
 
 } // namespace Spotlight

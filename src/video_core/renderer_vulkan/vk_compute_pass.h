@@ -75,6 +75,18 @@ private:
     ComputePassDescriptorQueue& descriptor_queue;
 };
 
+class DepthStencilPackPass final : public ComputePass {
+public:
+    DepthStencilPackPass(const Device& device, Scheduler& scheduler,
+                         DescriptorPool& descriptor_pool, ComputePassDescriptorQueue& queue);
+    void Pack(VkBuffer buffer, VkDeviceSize depth_offset, VkDeviceSize stencil_offset,
+              VkDeviceSize texels, bool float_depth, bool stencil_low);
+
+private:
+    Scheduler& scheduler;
+    ComputePassDescriptorQueue& descriptor_queue;
+};
+
 class Uint8Pass final : public ComputePass {
 public:
     explicit Uint8Pass(const Device& device_, Scheduler& scheduler_,
@@ -194,6 +206,13 @@ public:
     /// `out_offset` bytes past `buffer_offset`; blocks are row-major, layer after layer.
     void Encode(VkImageView source, u32 width, u32 height, u32 layers, bool bc3, VkBuffer buffer,
                 VkDeviceSize buffer_offset, VkDeviceSize buffer_size, VkDeviceSize out_offset);
+
+    /// Batched version of Encode across all mip levels of one layer batch, binding the compute
+    /// pipeline once and recording a single command-buffer closure.
+    void EncodeLevels(std::span<const vk::ImageView> level_views, u32 base_width, u32 base_height,
+                      u32 levels, u32 layers, bool bc3, VkBuffer buffer, VkDeviceSize buffer_offset,
+                      VkDeviceSize buffer_size, std::span<const u64> level_offsets,
+                      std::span<const u64> layer_bytes, u32 base_layer);
 
 private:
     Scheduler& scheduler;
