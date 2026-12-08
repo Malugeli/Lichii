@@ -5222,7 +5222,16 @@ void MainWindow::ShowFullscreen() {
                                                MONITOR_DEFAULTTONEAREST);
         const bool have_monitor = GetMonitorInfoW(monitor, &monitor_info);
         window->setProperty(BorderlessFullscreenProperty, true);
-        screen_geometry.adjust(0, 0, 0, 1);
+        // Rows added below the monitor: 1 by default. EDEN_NX2_BORDERLESS_PAD=-1 leaves the
+        // bottom row uncovered, so the window never covers the whole monitor and DWM keeps
+        // composing it as it does a window (no overlay plane or independent flip); 0 fits it.
+        int bottom_pad = 1;
+        if (const char* pad = std::getenv("EDEN_NX2_BORDERLESS_PAD")) {
+            bottom_pad = std::clamp(static_cast<int>(std::strtol(pad, nullptr, 10)), -8, 8);
+            LOG_INFO(Frontend, "Borderless fullscreen: {:+} rows below the monitor "
+                               "(EDEN_NX2_BORDERLESS_PAD)", bottom_pad);
+        }
+        screen_geometry.adjust(0, 0, 0, bottom_pad);
 #endif
         window->hide();
         // A maximized window keeps the work area and ignores the new geometry, so the taskbar
@@ -5237,7 +5246,7 @@ void MainWindow::ShowFullscreen() {
             // Use physical monitor bounds; the extra bottom pixel keeps this mode windowed.
             const auto& bounds = monitor_info.rcMonitor;
             SetWindowPos(reinterpret_cast<HWND>(window->winId()), nullptr, bounds.left, bounds.top,
-                         bounds.right - bounds.left, bounds.bottom - bounds.top + 1,
+                         bounds.right - bounds.left, bounds.bottom - bounds.top + bottom_pad,
                          SWP_NOACTIVATE | SWP_NOZORDER);
         }
 #endif
@@ -7900,6 +7909,22 @@ void MainWindow::OnGameListPrecompileShaders(u64 program_id, const std::string& 
 void MainWindow::PrepareShaderPrecache(u64 title_id, const std::filesystem::path& game_path) {
     namespace ShaderWarm = VideoCommon::ShaderWarm;
     ShaderWarm::RequestWarmBeforeStart(false);
+    // EDEN_NX2_PREDICT_SPIRV: the game's graphics programs, for the pipeline cache's diagnostic.
+    if (title_id != 0 && std::getenv("EDEN_NX2_PREDICT_SPIRV") != nullptr) {
+        ShaderWarm::BuildPredictInventory(*QtCommon::system, game_path, title_id);
+    } else if (title_id != 0 && std::getenv("EDEN_NX2_GRAPHICS_PRECOMPILE") != nullptr) {
+        // EDEN_NX2_GRAPHICS_PRECOMPILE: the renderer builds the inventory only when its
+        // precompile marker (game version, translation build, driver) is stale.
+        std::error_code ec;
+        const auto size = std::filesystem::file_size(game_path, ec);
+        const auto time = std::filesystem::last_write_time(game_path, ec);
+        std::string identity = fmt::format(
+            "{}|{}|{}", Common::FS::PathToUTF8String(game_path.filename()), size,
+            static_cast<long long>(time.time_since_epoch().count()));
+        ShaderWarm::SetInventorySource(std::move(identity), [game_path, title_id] {
+            ShaderWarm::BuildPredictInventory(*QtCommon::system, game_path, title_id);
+        });
+    }
     const auto mode = Settings::values.precache_shaders.GetValue();
     const auto warm_file = ShaderWarm::ComputeWarmPath(title_id);
     const bool requested = title_id != 0 && ShaderWarm::WarmRequested(warm_file);

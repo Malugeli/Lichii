@@ -46,6 +46,26 @@ std::optional<std::string> LowerProgram(std::span<const u8> program, LoweredCode
 /// NativeShaderHash of the code
 u64 StageHash(std::span<const u8> code);
 
+/// The hashes the emulator gives a graphics program it captures (EDEN_NX2_PREDICT_SPIRV
+/// inventory): the shader hash of its lowered code (pipeline keys) and its native program key.
+struct GraphicsProgramHashes {
+    u64 unique_hash{};
+    u64 native_key{};
+};
+
+/// Lowers a graphics program from the game files (its 128-byte header, then its code) as
+/// GenericEnvironment::LowerNativeCode lowers one captured from guest memory. `tessellation_stage`
+/// is a Shader::Ampere::TessellationStage. Returns the error text when it cannot be lowered there.
+std::optional<std::string> HashGraphicsProgram(std::span<const u8> program, bool geometry,
+                                               u32 tessellation_stage, GraphicsProgramHashes& out);
+
+/// HashGraphicsProgram that also gives the lowered code as the environment holds it (header,
+/// lowered instructions, address map) and the constant buffer its textures name (~0U: none)
+/// (EDEN_NX2_GRAPHICS_PRECOMPILE).
+std::optional<std::string> LowerGraphicsProgram(std::span<const u8> program, bool geometry,
+                                                u32 tessellation_stage, GraphicsProgramHashes& out,
+                                                std::vector<u64>* code, u32* texture_bound);
+
 struct ComputeControl {
     std::array<u32, 3> workgroup{};
     u32 shared_memory{};

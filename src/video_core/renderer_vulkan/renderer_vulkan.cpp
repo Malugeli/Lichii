@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -31,6 +33,7 @@
 #include "video_core/post_processing/fx_chain.h"
 #endif
 #include "video_core/renderer_vulkan/renderer_vulkan.h"
+#include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_blit_screen.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -288,9 +291,42 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
         VideoCommon::GpuSplit::Get().LendRender([&] { Composite(framebuffers); });
         return;
     }
+    FastLinkReplace::OnFrame();
     const bool trace = Common::DkbFrameTrace::Enabled();
     const auto entered = trace ? std::chrono::steady_clock::now()
                                : std::chrono::steady_clock::time_point{};
+    // EDEN_NX2_FRAME_TIMES=1: every interval between guest frames; each > 50 ms is logged, and a
+    // summary (frames, max, > 25 / > 50 / > 100 ms) every second.
+    static const bool frame_times = std::getenv("EDEN_NX2_FRAME_TIMES") != nullptr;
+    if (frame_times) {
+        static std::chrono::steady_clock::time_point last{};
+        static std::chrono::steady_clock::time_point window_begin{};
+        static u32 frames = 0, over25 = 0, over50 = 0, over100 = 0;
+        static double max_ms = 0.0;
+        const auto now = std::chrono::steady_clock::now();
+        if (last != std::chrono::steady_clock::time_point{}) {
+            const double ms = std::chrono::duration<double, std::milli>(now - last).count();
+            ++frames;
+            max_ms = (std::max)(max_ms, ms);
+            over25 += ms > 25.0 ? 1 : 0;
+            over50 += ms > 50.0 ? 1 : 0;
+            over100 += ms > 100.0 ? 1 : 0;
+            if (ms > 50.0) {
+                LOG_INFO(Render_Vulkan, "FRAME TIME slow interval_ms={:.3f}", ms);
+            }
+        } else {
+            window_begin = now;
+        }
+        last = now;
+        if (now - window_begin >= std::chrono::seconds{1}) {
+            LOG_INFO(Render_Vulkan,
+                     "FRAME TIME window frames={} max_ms={:.3f} over25={} over50={} over100={}",
+                     frames, max_ms, over25, over50, over100);
+            frames = over25 = over50 = over100 = 0;
+            max_ms = 0.0;
+            window_begin = now;
+        }
+    }
     SCOPE_EXIT {
         render_window.OnFrameDisplayed();
     };

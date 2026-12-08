@@ -101,6 +101,69 @@ std::optional<std::string> LowerProgram(std::span<const u8> program, LoweredCode
     return std::nullopt;
 }
 
+std::optional<std::string> LowerGraphicsProgram(std::span<const u8> program, bool geometry,
+                                                u32 tessellation_stage, GraphicsProgramHashes& out,
+                                                std::vector<u64>* code_out, u32* texture_bound) {
+    using Shader::Ampere::Instruction;
+    constexpr size_t HeaderSize = 128;
+    if (program.size() <= HeaderSize || (program.size() - HeaderSize) % sizeof(Instruction)) {
+        return "Graphics program shorter than its header or not whole instructions";
+    }
+    Shader::ProgramHeader sph;
+    std::memcpy(&sph, program.data(), sizeof(sph));
+    std::vector<Instruction> native((program.size() - HeaderSize) / sizeof(Instruction));
+    std::memcpy(native.data(), program.data() + HeaderSize, native.size() * sizeof(Instruction));
+    Shader::Ampere::ProgramCaptureState capture;
+    bool complete = false;
+    const size_t limit =
+        std::min<size_t>(native.size(), Shader::Ampere::ProgramCaptureState::MaximumInstructions);
+    for (u32 index = 0; index < limit; ++index) {
+        const auto result = capture.Observe(native[index], index);
+        if (result == Shader::Ampere::ProgramCaptureState::Result::InvalidTarget) {
+            return "out-of-range branch target";
+        }
+        if (result == Shader::Ampere::ProgramCaptureState::Result::Complete) {
+            native.resize(index + 1);
+            complete = true;
+            break;
+        }
+    }
+    if (!complete) {
+        return "no complete capture";
+    }
+    const std::vector<u32> traps = VideoCommon::NativeTrapOffsets(native);
+    if (!traps.empty()) {
+        return "trap guards (graphics refuses them)";
+    }
+    if (VideoCommon::LoadsProgramCounter(native, geometry)) {
+        return "loads its own address";
+    }
+    const VideoCommon::NativeLoweringInputs inputs{
+        .geometry = geometry,
+        .tessellation_stage = static_cast<Shader::Ampere::TessellationStage>(tessellation_stage),
+        .native_code_address = 0};
+    auto lowered = VideoCommon::LowerNativeProgram(native, inputs);
+    if (!lowered) {
+        return "lowering failed";
+    }
+    const auto code =
+        VideoCommon::MakeLoweredNativeCode(native, sph, HeaderSize, traps, lowered);
+    out.unique_hash = VideoCommon::NativeShaderHash(code->code);
+    out.native_key = code->native_program_key;
+    if (code_out) {
+        *code_out = code->code;
+    }
+    if (texture_bound) {
+        *texture_bound = code->texture_bound;
+    }
+    return std::nullopt;
+}
+
+std::optional<std::string> HashGraphicsProgram(std::span<const u8> program, bool geometry,
+                                               u32 tessellation_stage, GraphicsProgramHashes& out) {
+    return LowerGraphicsProgram(program, geometry, tessellation_stage, out, nullptr, nullptr);
+}
+
 u64 StageHash(std::span<const u8> code) {
     std::vector<u64> words(code.size() / sizeof(u64));
     std::memcpy(words.data(), code.data(), words.size() * sizeof(u64));

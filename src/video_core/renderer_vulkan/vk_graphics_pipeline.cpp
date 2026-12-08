@@ -22,6 +22,8 @@
 
 #include "common/bit_field.h"
 #include "common/zstd_compression.h"
+#include "video_core/renderer_vulkan/amd_pipeline_bench.h"
+#include "video_core/renderer_vulkan/driver_cache_files.h"
 #include "video_core/renderer_vulkan/fast_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/maxwell_to_vk.h"
 #include "video_core/renderer_vulkan/pipeline_statistics.h"
@@ -55,6 +57,80 @@
 #endif
 
 namespace Vulkan {
+
+namespace FastLinkReplace {
+/// EDEN_NX2_FAST_LINK_REPLACE (with EDEN_NX2_FAST_LINK_RUNTIME): a fast-linked pipeline is
+/// replaced by its whole build, made on a low-priority worker and stored as pipeline binaries;
+/// a pipeline with usable stored binaries is built from them instead of fast-linked.
+bool Enabled() {
+    static const bool enabled = std::getenv("EDEN_NX2_FAST_LINK_RUNTIME") != nullptr &&
+                                std::getenv("EDEN_NX2_FAST_LINK_REPLACE") != nullptr;
+    return enabled;
+}
+/// EDEN_NX2_FAST_LINK_TIMING (with EDEN_NX2_FAST_LINK_RUNTIME): one log line per session build
+bool Timing() {
+    static const bool enabled = std::getenv("EDEN_NX2_FAST_LINK_RUNTIME") != nullptr &&
+                                std::getenv("EDEN_NX2_FAST_LINK_TIMING") != nullptr;
+    return enabled;
+}
+/// EDEN_NX2_FAST_LINK_REPLACE_POLICY="frames=N,budget,max=M,workers=W" (round 11):
+/// frames=N  queue a replacement only once the pipeline was bound in N different frames
+///           (default 0: right after the fast link, as before);
+/// budget    skip replacements while the precompile's driver cache file has less headroom
+///           before the driver wraps it than EDEN_NX2_DRIVER_CACHE_RESERVE_MIB (DriverCacheFiles);
+/// max=M     at most M replacements per session;
+/// workers=W W low-priority replacement workers (default 1).
+struct Policy {
+    u32 frames{};
+    bool budget{};
+    u32 max{~0U};
+    u32 workers{1};
+};
+const Policy& GetPolicy() {
+    static const Policy policy = [] {
+        Policy p;
+        const char* const env = std::getenv("EDEN_NX2_FAST_LINK_REPLACE_POLICY");
+        if (env == nullptr) {
+            return p;
+        }
+        const std::string text{env};
+        const auto number = [&text](const char* name, u32 fallback) {
+            const auto at = text.find(name);
+            return at == std::string::npos
+                       ? fallback
+                       : static_cast<u32>(std::strtoul(text.c_str() + at + std::strlen(name),
+                                                       nullptr, 10));
+        };
+        p.frames = number("frames=", 0);
+        p.budget = text.find("budget") != std::string::npos;
+        p.max = number("max=", ~0U);
+        p.workers = std::clamp<u32>(number("workers=", 1), 1, 8);
+        LOG_INFO(Render_Vulkan, "FAST LINK REPLACE policy: frames={} budget={} max={} workers={}",
+                 p.frames, p.budget, p.max, p.workers);
+        return p;
+    }();
+    return policy;
+}
+Common::ThreadWorker& Worker() {
+    static Common::ThreadWorker worker{GetPolicy().workers, "VkPipelineReplace", {},
+                                       Common::ThreadPlacement::Background};
+    return worker;
+}
+std::atomic<u64> frame{};
+std::atomic<u32> skipped_budget{};
+std::atomic<u32> skipped_max{};
+std::atomic<u32> started{};
+void OnFrame() {
+    frame.fetch_add(1, std::memory_order_relaxed);
+}
+std::atomic<u32> queued{};
+std::atomic<u32> finished{};
+std::atomic<u32> cancelled{};
+std::atomic<u32> failed{};
+std::atomic<u32> depth{};
+std::atomic<u32> max_depth{};
+std::atomic<u32> from_binaries{};
+} // namespace FastLinkReplace
 
 struct SeparateArraySet {
     VkDescriptorSet handle;
@@ -654,6 +730,109 @@ std::pair<u64, u64> GraphicsPipeline::TakeTextureMemoCounts() noexcept {
 }
 
 // TODO(crueter): This is the worst-formatted code I have EVER seen
+GraphicsPipeline::~GraphicsPipeline() {
+    // The build first, which may still queue a replacement
+    build.reset();
+    if (replacement) {
+        std::unique_lock lock{replacement->mutex};
+        replacement->cancelled = true;
+        if (replacement->running) {
+            const auto begin = std::chrono::steady_clock::now();
+            replacement->done.wait(lock, [this] { return !replacement->running; });
+            LOG_INFO(Render_Vulkan,
+                     "FAST LINK REPLACE destructor of {:016x} waited {:.3f} ms for its replacement",
+                     key.Hash(),
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                               begin)
+                         .count());
+        }
+    }
+}
+
+void GraphicsPipeline::QueueReplacement() {
+    replacement = std::make_shared<Replacement>();
+    const auto queued_at = std::chrono::steady_clock::now();
+    const u32 depth = ++FastLinkReplace::depth;
+    ++FastLinkReplace::queued;
+    u32 seen = FastLinkReplace::max_depth.load();
+    while (depth > seen && !FastLinkReplace::max_depth.compare_exchange_weak(seen, depth)) {
+    }
+    const u32 frames_bound = replace_frames;
+    FastLinkReplace::Worker().QueueWork([this, state = replacement, queued_at, depth,
+                                         frames_bound] {
+        const FastLinkReplace::Policy& policy = FastLinkReplace::GetPolicy();
+        {
+            std::scoped_lock lock{state->mutex};
+            if (state->cancelled) {
+                ++FastLinkReplace::cancelled;
+                --FastLinkReplace::depth;
+                return;
+            }
+            if (policy.budget && (DriverCacheFiles::LowHeadroomFlag().load() ||
+                                  DriverCacheFiles::GuardedHeadroom() <
+                                      DriverCacheFiles::ReserveBytes())) {
+                if (++FastLinkReplace::skipped_budget == 1) {
+                    LOG_INFO(Render_Vulkan,
+                             "FAST LINK REPLACE budget: stopped, {} MiB left in {} (reserve {} "
+                             "MiB), {} replaced",
+                             DriverCacheFiles::GuardedHeadroom() >> 20,
+                             DriverCacheFiles::GuardedFile(),
+                             DriverCacheFiles::ReserveBytes() >> 20,
+                             FastLinkReplace::finished.load());
+                }
+                --FastLinkReplace::depth;
+                return;
+            }
+            if (FastLinkReplace::started.fetch_add(1) >= policy.max) {
+                ++FastLinkReplace::skipped_max;
+                --FastLinkReplace::depth;
+                return;
+            }
+            state->running = true;
+        }
+        const u64 hash = key.Hash();
+        const auto begin = std::chrono::steady_clock::now();
+        const auto before = binaries ? binaries->Counts()
+                                     : VideoCommon::ShaderCacheV2::DriverBlobCounts{};
+        bool ok = true;
+        try {
+            MakePipeline(replacement_render_pass, nullptr, true);
+        } catch (const std::exception&) {
+            ok = false;
+        }
+        const auto after = binaries ? binaries->Counts()
+                                    : VideoCommon::ShaderCacheV2::DriverBlobCounts{};
+        const double build_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin)
+                .count();
+        for (vk::ShaderModule& module : spv_modules) {
+            module.reset();
+        }
+        {
+            std::scoped_lock lock{state->mutex};
+            state->running = false;
+        }
+        state->done.notify_all();
+        // `this` may be gone from here on
+        const u32 left = --FastLinkReplace::depth;
+        const u32 number = ++FastLinkReplace::finished;
+        if (!ok) {
+            ++FastLinkReplace::failed;
+        }
+        LOG_INFO(Render_Vulkan,
+                 "FAST LINK REPLACE #{} pipe={:016x} ok={} queued_ms={:.3f} build_ms={:.3f} "
+                 "depth_at_queue={} depth_now={} max_depth={} binaries_written={} "
+                 "binaries_used={} cancelled_total={} frames_bound={} skipped_budget={} "
+                 "skipped_max={}",
+                 number, hash, ok,
+                 std::chrono::duration<double, std::milli>(begin - queued_at).count(), build_ms,
+                 depth, left, FastLinkReplace::max_depth.load(),
+                 after.written - before.written, after.used - before.used,
+                 FastLinkReplace::cancelled.load(), frames_bound,
+                 FastLinkReplace::skipped_budget.load(), FastLinkReplace::skipped_max.load());
+    });
+}
+
 GraphicsPipeline::GraphicsPipeline(
     Scheduler& scheduler_, BufferCache& buffer_cache_, TextureCache& texture_cache_,
     vk::PipelineCache& pipeline_cache_, PipelineBinaries* binaries_,
@@ -871,6 +1050,15 @@ GraphicsPipeline::GraphicsPipeline(
     descriptor_set_layout = *layout->set;
     separate_set_layout = *layout->separate_set;
     pipeline_layout = *layout->pipeline;
+    if (PreRasterLog::Enabled()) {
+        // The layout's content as the layout cache keys it: flags word, then binding, type,
+        // count, stage flags per binding (set 1 after ~0)
+        std::string content;
+        for (const u32 word : builder.LayoutKey(uses_push_descriptor, uses_descriptor_buffer)) {
+            content += fmt::format("{}{:x}", content.empty() ? "" : ",", word);
+        }
+        PreRasterLog::Register("LAYOUT", reinterpret_cast<u64>(pipeline_layout), content);
+    }
 
     const VkDescriptorSetLayout set_layout{descriptor_set_layout};
     if (!uses_descriptor_buffer) {
@@ -968,16 +1156,41 @@ GraphicsPipeline::GraphicsPipeline(
             if (emit_stages) {
                 spirv = emit_stages();
             }
-            for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
-                if (spirv[stage].empty()) {
-                    continue;
+            {
+                const PrecompileBuild::ScopedTime timed{&PrecompileBuild::Times::modules};
+                for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
+                    if (spirv[stage].empty()) {
+                        continue;
+                    }
+                    spv_modules[stage] =
+                        BuildGuestShader(device, spirv[stage], key.unique_hashes[stage + 1]);
                 }
-                spv_modules[stage] =
-                    BuildGuestShader(device, spirv[stage], key.unique_hashes[stage + 1]);
             }
-            const VkRenderPass render_pass{render_pass_cache.Get(MakeRenderPassKey(key.state, device))};
+            std::optional<PrecompileBuild::ScopedTime> timed_render_pass;
+            timed_render_pass.emplace(&PrecompileBuild::Times::render_pass);
+            const RenderPassKey render_pass_key{MakeRenderPassKey(key.state, device)};
+            const VkRenderPass render_pass{render_pass_cache.Get(render_pass_key)};
+            if (PreRasterLog::Enabled()) {
+                std::string content = "rt=";
+                for (const auto format : render_pass_key.color_formats) {
+                    content += fmt::format("{:x}.", static_cast<u32>(format));
+                }
+                content += fmt::format(
+                    " depth={:x} samples={} resolve={},{} clear={:x},{} discard={:x},{}",
+                    static_cast<u32>(render_pass_key.depth_format),
+                    static_cast<u32>(render_pass_key.samples), render_pass_key.resolve_color,
+                    render_pass_key.resolve_depth_stencil, render_pass_key.color_clear_mask,
+                    render_pass_key.depth_stencil_clear, render_pass_key.color_discard_mask,
+                    render_pass_key.depth_stencil_discard);
+                PreRasterLog::Register("RENDERPASS", reinterpret_cast<u64>(render_pass), content);
+            }
             Validate();
-            MakePipeline(render_pass, fragment_workers);
+            timed_render_pass.reset();
+            replacement_render_pass = render_pass;
+            {
+                const PrecompileBuild::ScopedTime timed{&PrecompileBuild::Times::make_pipeline};
+                MakePipeline(render_pass, fragment_workers);
+            }
         } catch (const Shader::Exception& exception) {
             LOG_ERROR(Render_Vulkan, "Graphics pipeline {:016x}: {}", key.Hash(), exception.what());
             throw;
@@ -998,8 +1211,14 @@ GraphicsPipeline::GraphicsPipeline(
         // of each one's SPIR-V while it lives (title 1: ~1,500 pipelines, 2-5 modules each).
         // Its SPIR-V is kept compressed (about a tenth of it), so that an evicted pipeline is
         // built again without translating its shaders.
+        const PrecompileBuild::ScopedTime timed_keep{&PrecompileBuild::Times::keep};
+        // EDEN_NX2_FAST_LINK_REPLACE: a fast-linked pipeline keeps its modules for its whole build
+        const bool replace = FastLinkReplace::Enabled() && linked_libraries[1] &&
+                             PrecompileBuild::t_override == nullptr;
         for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
-            spv_modules[stage].reset();
+            if (!replace) {
+                spv_modules[stage].reset();
+            }
             if (!spirv[stage].empty()) {
                 kept_spirv[stage] = Common::Compression::CompressDataZSTD(
                     reinterpret_cast<const u8*>(spirv[stage].data()),
@@ -1007,6 +1226,11 @@ GraphicsPipeline::GraphicsPipeline(
                 kept_spirv[stage].shrink_to_fit();
                 spirv[stage] = std::vector<u32>{};
             }
+        }
+        if (replace && FastLinkReplace::GetPolicy().frames > 0) {
+            replace_pending.store(true, std::memory_order_release);
+        } else if (replace) {
+            QueueReplacement();
         }
         if (worker_only_build) {
             const auto elapsed = std::chrono::steady_clock::now() - begin;
@@ -2741,6 +2965,17 @@ void GraphicsPipeline::RecordBinding(const PreparedBinding& binding,
     const bool update_rescaling{scheduler.UpdateRescaling(is_rescaling, IsMeshPipeline())};
     const bool bind_pipeline = binding.bind_pipeline ? *binding.bind_pipeline
                                                      : scheduler.UpdateGraphicsPipeline(this);
+    if (bind_pipeline && replace_pending.load(std::memory_order_relaxed)) {
+        // EDEN_NX2_FAST_LINK_REPLACE_POLICY frames=N: count the frames this pipeline is bound in
+        const u64 frame = FastLinkReplace::frame.load(std::memory_order_relaxed);
+        if (frame != replace_last_frame) {
+            replace_last_frame = frame;
+            if (++replace_frames >= FastLinkReplace::GetPolicy().frames &&
+                replace_pending.exchange(false, std::memory_order_acq_rel)) {
+                QueueReplacement();
+            }
+        }
+    }
     const bool bind_descriptor_buffer{
         descriptor_set_layout && uses_descriptor_buffer &&
         scheduler.UpdateDescriptorBufferChunk(binding.descriptor_buffer_chunk)};
@@ -2779,7 +3014,9 @@ void GraphicsPipeline::RecordBinding(const PreparedBinding& binding,
             if (!pipeline || build->Failed()) {
                 return;
             }
-            cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS, *pipeline);
+            const VkPipeline replaced = replaced_handle.load(std::memory_order_acquire);
+            cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                replaced != VK_NULL_HANDLE ? replaced : *pipeline);
         }
         const VkShaderStageFlags push_stages =
             mesh_emulation ? VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT
@@ -2838,7 +3075,8 @@ void GraphicsPipeline::RecordBinding(const PreparedBinding& binding,
 
 /// Creates the Vulkan pipeline for `render_pass`. A mesh pipeline without VK_EXT_mesh_shader is
 /// built from the mesh emulation's vertex shader as a point, line or triangle list.
-void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, Common::ThreadWorker* fragment_workers) {
+void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, Common::ThreadWorker* fragment_workers,
+                                    bool whole_only) {
     if (IsMeshPipeline() && !device.IsExtMeshShaderSupported() && !mesh_emulation) {
         return;
     }
@@ -3378,16 +3616,166 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, Common::ThreadWork
         .basePipelineIndex = 0,
     };
     const auto& logical = device.GetLogical();
-    if (fragment_workers && !binaries && !is_mesh && !mesh_emulation &&
+    // EDEN_NX2_PRERASTER_LOG: the libraries built below are logged with their SPIR-V hashes
+    PreRasterLog::Context pre_raster_context;
+    if (PreRasterLog::Enabled()) {
+        pre_raster_context.pipe = key.Hash();
+        for (size_t stage = 0; stage < NUM_STAGES && stage < pre_raster_context.modules.size();
+             ++stage) {
+            if (spv_modules[stage] && !spirv[stage].empty()) {
+                pre_raster_context.modules[stage] = {
+                    *spv_modules[stage],
+                    Common::CityHash64(reinterpret_cast<const char*>(spirv[stage].data()),
+                                       spirv[stage].size() * sizeof(u32))};
+            }
+        }
+        PreRasterLog::t_context = &pre_raster_context;
+    }
+    SCOPE_EXIT {
+        PreRasterLog::t_context = nullptr;
+    };
+    if (whole_only) {
+        // EDEN_NX2_FAST_LINK_REPLACE: the whole pipeline, stored as binaries for the next boot
+        vk::Pipeline whole =
+            binaries ? binaries->CreateGraphicsPipeline(pipeline_ci, *pipeline_cache,
+                                                        GraphicsRecordKey(key))
+                     : logical.CreateGraphicsPipeline(pipeline_ci, *pipeline_cache);
+        replaced_pipeline = std::move(whole);
+        replaced_handle.store(*replaced_pipeline, std::memory_order_release);
+        TracePipelineBuild("END", "graphics", key.Hash(), key.unique_hashes, unoptimized,
+                           std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now() - trace_begin)
+                               .count());
+        return;
+    }
+    // EDEN_NX2_FAST_LINK_RUNTIME: the session fast-links where it can even with pipeline binaries
+    // (AMD), and mesh pipelines too (task and mesh, then fragment).
+    static const bool fast_link_runtime = std::getenv("EDEN_NX2_FAST_LINK_RUNTIME") != nullptr;
+    const bool fast_link_vertex = !is_mesh && shader_stages.size() == 2 &&
+                                  shader_stages[0].stage == VK_SHADER_STAGE_VERTEX_BIT &&
+                                  shader_stages[1].stage == VK_SHADER_STAGE_FRAGMENT_BIT;
+    const bool fast_link_mesh =
+        fast_link_runtime && is_mesh && !mesh_emulation &&
+        (shader_stages.size() == 2 || shader_stages.size() == 3) &&
+        shader_stages.back().stage == VK_SHADER_STAGE_FRAGMENT_BIT &&
+        shader_stages[shader_stages.size() - 2].stage == VK_SHADER_STAGE_MESH_BIT_EXT &&
+        (shader_stages.size() == 2 || shader_stages[0].stage == VK_SHADER_STAGE_TASK_BIT_EXT);
+    const bool fast_link_stages = fast_link_vertex || fast_link_mesh;
+    if (AmdBuildBench::Enabled() && !mesh_emulation) {
+        AmdBuildBench::Run(device, pipeline_ci, key.Hash(), key.unique_hashes, spirv, is_mesh);
+    }
+    // EDEN_NX2_GRAPHICS_PRECOMPILE: the precompile's and the measurement's builds, which keep no
+    // pipeline.
+    if (PrecompileBuild::t_override != nullptr && !mesh_emulation) {
+        PrecompileBuild::Override& o = *PrecompileBuild::t_override;
+        // EDEN_NX2_PRECOMPILE_MEASURE_MODE=fastlink: the pipelines the session would fast-link
+        // (below, where binaries and the fragment workers allow it) go through that very path.
+        if (o.mode == PrecompileBuild::Mode::FastLink && o.fragment_workers != nullptr &&
+            device.IsExtGraphicsPipelineLibraryEnabled() && key.state.xfb_enabled == 0 &&
+            (!rasterization_ci.rasterizerDiscardEnable || key.state.extended_dynamic_state_2) &&
+            fast_link_stages) {
+            PrecompileBuild::Describe(pipeline_ci, spirv, o);
+            o.real_path = true;
+            FastLinkTimes times;
+            const auto begin = std::chrono::steady_clock::now();
+            try {
+                auto linked = BuildFastLinkedGraphicsPipeline(logical, o.cache, pipeline_ci,
+                                                              *o.fragment_workers, &times);
+                o.ms = std::chrono::duration<double, std::milli>(
+                           std::chrono::steady_clock::now() - begin)
+                           .count();
+            } catch (const vk::Exception& exception) {
+                o.ms = -1.0;
+                // EDEN_NX2_LIBRARY_BINARIES: which call of the fast link failed
+                if (LibraryBinaries::GetMode() != LibraryBinaries::Mode::Off) {
+                    static std::atomic<u32> logged{};
+                    if (logged.fetch_add(1) < 60) {
+                        LOG_INFO(Render_Vulkan,
+                                 "LIBRARY BINARIES fast link failed pipe={:016x} result={} "
+                                 "vi={:.3f} pre={:.3f} frag={:.3f} out={:.3f} link={:.3f}",
+                                 key.Hash(), static_cast<int>(exception.GetResult()),
+                                 times.ms[0], times.ms[1], times.ms[2], times.ms[3],
+                                 times.ms[4]);
+                    }
+                }
+            }
+            o.parts = times.ms;
+            double serial = 0.0;
+            for (const double part : times.ms) {
+                serial += part > 0.0 ? part : 0.0;
+            }
+            o.serial_ms = serial;
+            if (PrecompileBuild::t_times != nullptr) {
+                PrecompileBuild::t_times->driver += PrecompileBuild::MsToNs(serial);
+            }
+            return;
+        }
+        // EDEN_NX2_PRECOMPILE_MEASURE_MODE=binary: the session's own build, from the stored
+        // pipeline binaries when they are still the driver's.
+        if (o.mode == PrecompileBuild::Mode::Binary) {
+            PrecompileBuild::Describe(pipeline_ci, spirv, o);
+            if (binaries == nullptr) {
+                o.ms = -1.0;
+                return;
+            }
+            const auto before = binaries->Counts();
+            const auto begin = std::chrono::steady_clock::now();
+            try {
+                vk::Pipeline built = binaries->CreateGraphicsPipeline(
+                    pipeline_ci, o.cache != VK_NULL_HANDLE ? o.cache : *pipeline_cache,
+                    GraphicsRecordKey(key));
+                o.ms = std::chrono::duration<double, std::milli>(
+                           std::chrono::steady_clock::now() - begin)
+                           .count();
+            } catch (const vk::Exception&) {
+                o.ms = -1.0;
+            }
+            const auto after = binaries->Counts();
+            o.binary_result = after.used > before.used         ? 1
+                              : after.rejected > before.rejected ? 2
+                                                                 : 0;
+            if (PrecompileBuild::t_times != nullptr) {
+                PrecompileBuild::t_times->driver += PrecompileBuild::MsToNs(o.ms);
+            }
+            return;
+        }
+        PrecompileBuild::Run(device, pipeline_ci, is_mesh, spirv, o);
+        return;
+    }
+    // EDEN_NX2_FAST_LINK_REPLACE: stored binaries (a replacement of an earlier session) first
+    bool stored_binaries = false;
+    const auto session_begin = std::chrono::steady_clock::now();
+    if (fragment_workers && (!binaries || fast_link_runtime) && !mesh_emulation &&
         key.state.xfb_enabled == 0 &&
         (!rasterization_ci.rasterizerDiscardEnable || key.state.extended_dynamic_state_2) &&
-        shader_stages.size() == 2 && shader_stages[0].stage == VK_SHADER_STAGE_VERTEX_BIT &&
-        shader_stages[1].stage == VK_SHADER_STAGE_FRAGMENT_BIT) {
+        fast_link_stages &&
+        !(stored_binaries = FastLinkReplace::Enabled() && binaries != nullptr &&
+                            binaries->HasStoredGraphics(pipeline_ci, GraphicsRecordKey(key)))) {
         try {
             auto linked = BuildFastLinkedGraphicsPipeline(logical, *pipeline_cache, pipeline_ci,
                                                           *fragment_workers);
             linked_libraries = std::move(linked.libraries);
             pipeline = std::move(linked.pipeline);
+            if (FastLinkReplace::Timing()) {
+                LOG_INFO(Render_Vulkan,
+                         "FAST LINK BUILD pipe={:016x} mesh={} ms={:.3f} replace_depth={}",
+                         key.Hash(), is_mesh,
+                         std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - session_begin)
+                             .count(),
+                         FastLinkReplace::depth.load());
+            }
+            if (fast_link_runtime) {
+                static std::atomic<u32> fast_linked{};
+                const u32 count = ++fast_linked;
+                static std::atomic<u32> fast_linked_mesh{};
+                const u32 mesh_count = is_mesh ? ++fast_linked_mesh : fast_linked_mesh.load();
+                if (count <= 16 || count % 100 == 0 || (is_mesh && mesh_count <= 16)) {
+                    LOG_INFO(Render_Vulkan,
+                             "EDEN_NX2_FAST_LINK_RUNTIME: {} pipelines fast-linked ({} mesh)",
+                             count, mesh_count);
+                }
+            }
         } catch (const vk::Exception& exception) {
             if (exception.GetResult() == VK_ERROR_DEVICE_LOST) {
                 throw;
@@ -3398,9 +3786,24 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, Common::ThreadWork
         }
     }
     if (!pipeline) {
+        const auto before = stored_binaries ? binaries->Counts()
+                                            : VideoCommon::ShaderCacheV2::DriverBlobCounts{};
         pipeline = binaries ? binaries->CreateGraphicsPipeline(pipeline_ci, *pipeline_cache,
                                                                GraphicsRecordKey(key))
                             : logical.CreateGraphicsPipeline(pipeline_ci, *pipeline_cache);
+        if (stored_binaries || FastLinkReplace::Timing()) {
+            const bool from_stored = stored_binaries && binaries->Counts().used > before.used;
+            const u32 count = from_stored ? ++FastLinkReplace::from_binaries
+                                   : FastLinkReplace::from_binaries.load();
+            LOG_INFO(Render_Vulkan,
+                     "FAST LINK WHOLE BUILD pipe={:016x} mesh={} ms={:.3f} stored_binaries={} "
+                     "used_binaries={} from_binaries_total={}",
+                     key.Hash(), is_mesh,
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                               session_begin)
+                         .count(),
+                     stored_binaries, from_stored, count);
+        }
     }
     TracePipelineBuild("END", "graphics", key.Hash(), key.unique_hashes, unoptimized,
                        std::chrono::duration<double, std::milli>(

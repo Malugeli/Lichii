@@ -804,8 +804,14 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
             has_broken_cube_compatibility = true;
         }
 
-        // AMD drivers (2026+) have broken float16 math on DKCR
-        if (features.shader_float16_int8.shaderFloat16) {
+        // AMD drivers (2026+) have broken float16 math on DKCR. EDEN_NX2_AMD_FLOAT16 keeps it on
+        // for every title, so one that renders correctly with it can run its half-precision
+        // shader math at RDNA3/RDNA4's doubled rate (#1153).
+        if (features.shader_float16_int8.shaderFloat16 && EnvFlagSet("EDEN_NX2_AMD_FLOAT16")) {
+            LOG_WARNING(Render_Vulkan,
+                        "AMD float16 math kept on by EDEN_NX2_AMD_FLOAT16; DKCR renders wrongly "
+                        "with it");
+        } else if (features.shader_float16_int8.shaderFloat16) {
             LOG_WARNING(Render_Vulkan,
                         "AMD drivers (2026+) have broken float16 math");
             features.shader_float16_int8.shaderFloat16 = false;
@@ -1012,6 +1018,18 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
         }
     }
 #endif
+    // EDEN_NX2_AMD_BUILD_BENCH: the driver's own pipeline cache off, so the benchmark's repeated
+    // builds of one pipeline each compile in full.
+    VkDevicePipelineBinaryInternalCacheControlKHR internal_cache_control{
+        .sType = VK_STRUCTURE_TYPE_DEVICE_PIPELINE_BINARY_INTERNAL_CACHE_CONTROL_KHR,
+        .pNext = first_next,
+        .disableInternalCache = VK_TRUE,
+    };
+    if (std::getenv("EDEN_NX2_AMD_BUILD_BENCH") != nullptr && extensions.pipeline_binary &&
+        properties.pipeline_binary.pipelineBinaryInternalCacheControl) {
+        first_next = &internal_cache_control;
+        LOG_INFO(Render_Vulkan, "AMD build bench: the driver's internal pipeline cache is off");
+    }
     logical = vk::Device::Create(physical, queue_cis, ExtensionListForVulkan(loaded_extensions), first_next, dld);
 
     graphics_queue = logical.GetQueue(graphics_family);
@@ -2200,12 +2218,26 @@ void Device::RemoveUnsuitableExtensions() {
                                VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
     }
 
+    if (std::getenv("EDEN_NX2_AMD_BUILD_BENCH") != nullptr) {
+        LOG_INFO(Render_Vulkan,
+                 "AMD build bench: graphics pipeline library ext {}, pipeline library ext {}, "
+                 "feature {}, fast linking {}, independent interpolation {}",
+                 extensions.graphics_pipeline_library, extensions.pipeline_library,
+                 features.graphics_pipeline_library.graphicsPipelineLibrary != VK_FALSE,
+                 properties.graphics_pipeline_library.graphicsPipelineLibraryFastLinking !=
+                     VK_FALSE,
+                 properties.graphics_pipeline_library
+                         .graphicsPipelineLibraryIndependentInterpolationDecoration != VK_FALSE);
+    }
     if (!extensions.graphics_pipeline_library || !extensions.pipeline_library ||
         !features.graphics_pipeline_library.graphicsPipelineLibrary ||
         !properties.graphics_pipeline_library.graphicsPipelineLibraryFastLinking ||
         !properties.graphics_pipeline_library.graphicsPipelineLibraryIndependentInterpolationDecoration ||
-        GetDriverID() != VK_DRIVER_ID_NVIDIA_PROPRIETARY ||
-        !Settings::values.use_graphics_pipeline_library.GetValue()) {
+        ((GetDriverID() != VK_DRIVER_ID_NVIDIA_PROPRIETARY ||
+          !Settings::values.use_graphics_pipeline_library.GetValue()) &&
+         std::getenv("EDEN_NX2_AMD_BUILD_BENCH") == nullptr &&
+         std::getenv("EDEN_NX2_PRECOMPILE_GPL") == nullptr &&
+         std::getenv("EDEN_NX2_FAST_LINK_RUNTIME") == nullptr)) {
         RemoveExtensionFeature(extensions.graphics_pipeline_library,
                                features.graphics_pipeline_library,
                                VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);

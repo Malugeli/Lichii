@@ -46,7 +46,13 @@ struct ShaderRecord {
     ProgramStage stage{};
     std::span<const u8> code;
     std::span<const u8> control;
+    /// Programs the container links into one program (a BNSH variation, a BAHS program, a
+    /// SHDROUNC variation) share this id; it is unique in the process (NextRecordGroups).
+    u64 group{};
 };
+
+/// Reserves `count` consecutive record group ids and returns the first.
+u64 NextRecordGroups(u64 count);
 
 /// The game's Zstandard dictionaries (Pack/ZsDic.pack.zs), by dictionary ID.
 class ZstdDictionaries {

@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bitset>
+#include <map>
 #include <bit>
 #include <charconv>
 #include <chrono>
@@ -21,6 +23,7 @@
 #include <new>
 #include <optional>
 #include <random>
+#include <set>
 #include <span>
 #include <string_view>
 #include <thread>
@@ -56,6 +59,9 @@
 #include "video_core/pipeline_cache_files.h"
 #include "video_core/renderer_vulkan/async_draw_policy.h"
 #include "video_core/renderer_vulkan/fixed_pipeline_state.h"
+#include "video_core/renderer_vulkan/driver_cache_files.h"
+#include "video_core/renderer_vulkan/library_binaries.h"
+#include "video_core/renderer_vulkan/pre_raster_log.h"
 #include "video_core/renderer_vulkan/maxwell_to_vk.h"
 #include "video_core/renderer_vulkan/mesh_fallback_limits.h"
 #include "video_core/renderer_vulkan/pipeline_eviction_policy.h"
@@ -84,6 +90,10 @@
 #include "video_core/shader_environment.h"
 #include "video_core/shader_notify.h"
 #include "video_core/shader_warm/shader_warm_builder.h"
+#include "video_core/shader_warm/shader_archives.h"
+#include "video_core/shader_warm/warm_records.h"
+#include "video_core/renderer_vulkan/amd_pipeline_bench.h"
+#include "shader_recompiler/frontend/ampere/program_override.h"
 #include "video_core/surface.h"
 #include "video_core/vulkan_common/vk_enum_string_helper.h"
 #include "video_core/vulkan_common/vulkan_device.h"
@@ -931,9 +941,13 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
         device.HasBrokenParallelShaderCompiling()
             ? 1
             : std::min(cpu_threads, std::max<size_t>(std::thread::hardware_concurrency() / 2, 2));
+    // EDEN_NX2_PRECOMPILE_GPL turns the extension on elsewhere for the precompile's libraries
+    // alone: the game's pipelines stay whole there.
     if (device.IsExtGraphicsPipelineLibraryEnabled() &&
         !device.HasBrokenParallelShaderCompiling() &&
-        !device.IsKhrPipelineExecutablePropertiesEnabled()) {
+        !device.IsKhrPipelineExecutablePropertiesEnabled() &&
+        (std::getenv("EDEN_NX2_PRECOMPILE_GPL") == nullptr ||
+         device.GetDriverID() == VK_DRIVER_ID_NVIDIA_PROPRIETARY)) {
         fragment_library_workers.reset(new Common::ThreadWorker{
             driver_threads, "VkFragmentBuilder", {}, Common::ThreadPlacement::Background});
         LOG_INFO(Render_Vulkan, "Fast-linked graphics pipeline libraries enabled");
@@ -1382,6 +1396,9 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
     }
     shader_cache_v2 = cache_v2.get();
     pipeline_binaries = PipelineBinaries::Open(device, base_dir);
+    // EDEN_NX2_LIBRARY_BINARIES: GPL shader libraries kept as pipeline binaries in a file of ours
+    LibraryBinaries::Init(device.GetDispatchLoader(), *device.GetLogical(),
+                          device.IsKhrPipelineBinarySupported());
     // Without the lock: another emulator's appends are complete records or a cut-off tail.
     // The payload hashes are checked on the shader job workers.
     auto log_v2 = std::make_shared<CacheV2::LogFile>(CacheV2::ReadLogFile(
@@ -1500,6 +1517,244 @@ void PipelineCache::StopBackgroundJobs() {
 // before it constructs the pipeline, and sets the flag
 static thread_local bool* t_dropped_unmapped_pointer_word{};
 
+namespace {
+/// EDEN_NX2_PREDICT_SPIRV: set while this thread translates a graphics record for the diagnostic.
+/// CreateGraphicsPipeline keeps each stage's SPIR-V here and constructs no pipeline.
+struct PredictCapture {
+    /// Program index (key.unique_hashes) whose runtime info or bindings are made independent of
+    /// the other stages and the pipeline state; ~0 for none
+    size_t target{~size_t{}};
+    bool canonical_interface{}; ///< Inputs and outputs from the stage's own program alone
+    bool canonical_state{};     ///< Default fixed state
+    bool fresh_bindings{};      ///< Bindings counted from 0 as if no stage came before
+    /// With canonical_state: the PredictStateField bits made canonical (the others keep the
+    /// pipeline's values)
+    u32 state_fields{~0U};
+    /// Keep every stage's fixed state fields as text (before any canonical change), in `fields`
+    bool record_fields{};
+    /// With canonical attribute types: a generic the program reads only as integer bits
+    /// (BitCastU32F32 of every load) is UnsignedInt, the others Float
+    bool infer_attributes{};
+    std::array<std::vector<u32>, Maxwell::MaxShaderProgram> spirv;
+    std::array<std::array<std::string, 11>, Maxwell::MaxShaderProgram> fields;
+    bool failed{};
+    std::string error;
+};
+thread_local PredictCapture* t_predict{};
+
+/// Fixed state fields of a stage's runtime info, for the state ablation
+enum PredictStateField : u32 {
+    StateAttributes,  ///< generic_input_types (of the generics the stage reads)
+    StateConvertDepth,
+    StateEarlyZ,
+    StateD24,
+    StateTopology,
+    StatePointSize,
+    StateAlphaTest,
+    StateYNegate,
+    StateXfb,
+    StateColorTypes,
+    StateDualSource,
+    NumPredictStateFields,
+};
+constexpr std::array<const char*, NumPredictStateFields> PredictStateFieldNames{
+    "attribute_types", "convert_depth", "early_z",     "d24_quantize",
+    "input_topology",  "point_size",    "alpha_test",  "y_negate",
+    "xfb",             "color_types",   "dual_source"};
+
+/// Each fixed state field of `info` as text
+std::array<std::string, NumPredictStateFields> StateFieldText(const Shader::RuntimeInfo& info,
+                                                              const Shader::IR::Program& program) {
+    std::array<std::string, NumPredictStateFields> text;
+    for (size_t index = 0; index < info.generic_input_types.size(); ++index) {
+        text[StateAttributes] += program.info.loads.Generic(index)
+                                     ? static_cast<char>('0' + static_cast<int>(
+                                                                   info.generic_input_types[index]))
+                                     : '-';
+    }
+    text[StateConvertDepth] = info.convert_depth_mode ? "1" : "0";
+    text[StateEarlyZ] = info.force_early_z ? "1" : "0";
+    text[StateD24] = info.quantize_frag_depth_d24 ? "1" : "0";
+    text[StateTopology] = fmt::format("{}", static_cast<int>(info.input_topology));
+    text[StatePointSize] =
+        info.fixed_state_point_size ? fmt::format("{}", *info.fixed_state_point_size) : "none";
+    text[StateAlphaTest] =
+        info.alpha_test_func ? fmt::format("{}/{}", static_cast<int>(*info.alpha_test_func),
+                                           info.alpha_test_reference)
+                             : fmt::format("none/{}", info.alpha_test_reference);
+    text[StateYNegate] = info.y_negate ? "1" : "0";
+    text[StateXfb] = fmt::format("{}", info.xfb_count);
+    if (info.xfb_count != 0) {
+        text[StateXfb] += fmt::format(
+            ":{:016x}", Common::CityHash64(reinterpret_cast<const char*>(info.xfb_varyings.data()),
+                                           sizeof(info.xfb_varyings)));
+    }
+    for (const auto type : info.color_output_types) {
+        text[StateColorTypes] += static_cast<char>('0' + static_cast<int>(type));
+    }
+    text[StateDualSource] = info.dual_source_blend ? "1" : "0";
+    return text;
+}
+
+/// The runtime info of `program` that depends on its own program only, for the parts the capture
+/// asks for
+void CanonicalRuntimeInfo(Shader::RuntimeInfo& info, const Shader::IR::Program& program,
+                          const PredictCapture& capture) {
+    const Shader::Stage stage{program.stage};
+    if (capture.canonical_interface) {
+        // The previous stage writes what this stage reads (the first stage: everything, as
+        // without a previous program).
+        if (stage == Shader::Stage::VertexB || stage == Shader::Stage::Task) {
+            info.previous_stage_stores = {};
+            info.previous_stage_stores.mask.set();
+        } else {
+            info.previous_stage_stores = program.info.loads;
+        }
+        info.previous_stage_legacy_stores_mapping.clear();
+        info.per_primitive_generics.reset();
+        info.noperspective_outputs.reset();
+        info.scaled_noperspective_inputs =
+            stage == Shader::Stage::Fragment && !program.info.loads_indexed_attributes;
+    }
+    if (capture.canonical_state) {
+        const auto canonical = [&capture](PredictStateField field) {
+            return (capture.state_fields & (1U << field)) != 0;
+        };
+        if (canonical(StateAttributes)) {
+            info.generic_input_types.fill(Shader::AttributeType::Float);
+            if (capture.infer_attributes) {
+                std::array<bool, 32> integer_use{};
+                std::array<bool, 32> float_use{};
+                for (const Shader::IR::Block* const block : program.blocks) {
+                    for (const Shader::IR::Inst& inst : block->Instructions()) {
+                        for (size_t arg = 0; arg < inst.NumArgs(); ++arg) {
+                            const Shader::IR::Value value{inst.Arg(arg)};
+                            if (value.IsImmediate()) {
+                                continue;
+                            }
+                            const Shader::IR::Inst* const load{value.InstRecursive()};
+                            if (load->GetOpcode() != Shader::IR::Opcode::GetAttribute ||
+                                !Shader::IR::IsGeneric(load->Arg(0).Attribute())) {
+                                continue;
+                            }
+                            const u32 generic =
+                                Shader::IR::GenericAttributeIndex(load->Arg(0).Attribute());
+                            (inst.GetOpcode() == Shader::IR::Opcode::BitCastU32F32
+                                 ? integer_use
+                                 : float_use)[generic] = true;
+                        }
+                    }
+                }
+                for (size_t index = 0; index < 32; ++index) {
+                    if (integer_use[index] && !float_use[index]) {
+                        info.generic_input_types[index] = Shader::AttributeType::UnsignedInt;
+                    }
+                }
+            }
+        }
+        if (canonical(StateConvertDepth)) {
+            info.convert_depth_mode = false;
+        }
+        if (canonical(StateEarlyZ)) {
+            info.force_early_z = false;
+        }
+        if (canonical(StateD24)) {
+            info.quantize_frag_depth_d24 = false;
+        }
+        if (canonical(StateTopology)) {
+            info.input_topology = Shader::InputTopology::Triangles;
+        }
+        if (canonical(StatePointSize)) {
+            // Points from the program's own output topology keep a size: the default 1.0.
+            info.fixed_state_point_size.reset();
+            if ((stage == Shader::Stage::Mesh && program.mesh.topology == 0) ||
+                (stage == Shader::Stage::Geometry &&
+                 program.output_topology == Shader::OutputTopology::PointList)) {
+                info.fixed_state_point_size = 1.0f;
+            }
+        }
+        if (canonical(StateAlphaTest)) {
+            info.alpha_test_func.reset();
+            if (stage == Shader::Stage::Fragment) {
+                info.alpha_test_func = Shader::CompareFunction::Always;
+            }
+            info.alpha_test_reference = 0.0f;
+        }
+        if (canonical(StateYNegate)) {
+            info.y_negate = false;
+        }
+        if (canonical(StateXfb)) {
+            info.xfb_varyings = {};
+            info.xfb_count = 0;
+        }
+        if (canonical(StateColorTypes)) {
+            info.color_output_types = {};
+        }
+        if (canonical(StateDualSource)) {
+            info.dual_source_blend = false;
+        }
+    }
+}
+
+/// EDEN_NX2_GRAPHICS_PRECOMPILE: set while this thread translates a precompile unit or a
+/// measured record. CreateGraphicsPipeline builds the pipeline object as usual (the caller builds
+/// it), keeps each stage's SPIR-V hash and, when asked, makes every stage's runtime info canonical.
+struct PrecompileCapture {
+    bool canonical{};        ///< Every stage gets the default fixed state (CanonicalRuntimeInfo)
+    bool infer_attributes{}; ///< With canonical: attribute types inferred from the program
+    bool early_z{};          ///< With canonical: early fragment tests forced
+    bool point_size{};       ///< With canonical: vertex programs write point size 1.0
+    bool convert_depth{};    ///< With canonical: vertex and mesh programs convert depth to 0..1
+    bool record_fields{};    ///< Keep each stage's state fields, as given and made canonical
+    std::array<u64, Maxwell::MaxShaderProgram> spirv{};
+    std::array<std::array<std::string, NumPredictStateFields>, Maxwell::MaxShaderProgram> fields;
+    std::array<std::array<std::string, NumPredictStateFields>, Maxwell::MaxShaderProgram>
+        canonical_fields;
+    /// EDEN_NX2_PRERASTER_LOG: what the fragment stage's SPIR-V depends on besides its program
+    /// (FragmentContextText)
+    std::string fragment_context;
+};
+thread_local PrecompileCapture* t_precompile{};
+
+/// The fragment stage's inputs from outside its own program, as emitted: the binding numbers
+/// the earlier stages used up, the generic input components the previous stage writes and this
+/// one reads, the input types, per-primitive and noperspective inputs, the legacy mapping.
+std::string FragmentContextText(const Shader::RuntimeInfo& info, const Shader::IR::Program& program,
+                                const Shader::Backend::Bindings& binding) {
+    u64 inputs_low = 0;
+    u64 inputs_high = 0;
+    u32 loads = 0;
+    std::string types;
+    for (size_t g = 0; g < 32; ++g) {
+        loads |= program.info.loads.Generic(g) ? (1U << g) : 0U;
+        for (size_t c = 0; c < 4; ++c) {
+            if (info.previous_stage_stores.Generic(g, c) && program.info.loads.Generic(g, c)) {
+                const size_t bit = g * 4 + c;
+                (bit < 64 ? inputs_low : inputs_high) |= 1ULL << (bit & 63);
+            }
+        }
+        if (program.info.loads.Generic(g)) {
+            types += static_cast<char>('0' + static_cast<int>(info.generic_input_types[g]));
+        }
+    }
+    return fmt::format("b={},{},{},{},{},{},{},{}|in={:016x}{:016x}|loads={:08x}|ty={}|pp={:08x}"
+                       "|snp={}|lm={}",
+                       binding.unified, binding.uniform_buffer, binding.storage_buffer,
+                       binding.texture, binding.image, binding.texture_scaling_index,
+                       binding.image_scaling_index, binding.separate_texture, inputs_high,
+                       inputs_low, loads, types.empty() ? "-" : types,
+                       info.per_primitive_generics.to_ulong(), info.scaled_noperspective_inputs,
+                       info.previous_stage_legacy_stores_mapping.size());
+}
+
+u64 SpirvHash(const std::vector<u32>& code) {
+    return code.empty() ? 0
+                        : (std::max)(Common::CityHash64(reinterpret_cast<const char*>(code.data()),
+                                                        code.size() * sizeof(u32)),
+                                     u64{2});
+}
+} // Anonymous namespace
+
 std::unique_ptr<GraphicsPipeline> PipelineCache::TranslateCachedGraphics(
     std::span<const u8> payload, const GraphicsPipelineCacheKey& key,
     PipelineStatistics* statistics, bool& incomplete) {
@@ -1546,6 +1801,3050 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::TranslateCachedGraphics(
     return pipeline;
 }
 
+namespace {
+/// EDEN_NX2_PREDICT_SPIRV: one stage of one graphics record
+struct PredictStage {
+    u64 pipeline{};
+    u64 program{};
+    size_t index{}; ///< Program index in the key
+    u8 type{};      ///< PredictTypeNames
+    /// Hashes of the truth and of the variants (PredictVariantNames); 0: no SPIR-V (translation
+    /// skipped the pipeline), 1: the translation threw
+    std::array<u64, 6> hashes{};
+    VideoCommon::PredictReads reads; ///< Of the P1 translation
+    std::string error;               ///< First translation error
+    /// Truth fixed state fields (PredictStateField) of the stage
+    std::array<std::string, NumPredictStateFields> state;
+    /// ShaderCache::MeshStateHash from the recorded environment: with its pass-through header,
+    /// and without
+    std::array<u64, 2> mesh_state{};
+    u32 ablation_tried{}; ///< P1 mismatch: PredictAblation bits whose reads differ
+    u32 ablation_fixed{}; ///< Of them: restoring that kind alone gives the truth
+    bool state_ablated{}; ///< P1 matches and P2s doesn't: the state fields were ablated
+    u64 p2s_inferred{};   ///< Vertex: P2s with attribute types inferred from the program
+    u32 state_breaks{};   ///< Canonical value of this field alone breaks the match
+    u32 state_restores{}; ///< Every field canonical but this one matches
+};
+
+/// Kinds of reads the P1 ablation restores from the record, one at a time
+enum PredictAblation : u32 {
+    // 0..NumCbufConsumers-1: constant buffer reads of that Shader::CbufConsumer
+    AblateAllCbuf = Shader::NumCbufConsumers,
+    AblateStoragePointer,
+    AblateTextureType,
+    AblatePixelFormat,
+    AblateReplacement,
+    AblateViewport,
+    AblateEverything,
+    NumAblations,
+};
+constexpr std::array<const char*, NumAblations> PredictAblationNames{
+    "cbuf_other",     "cbuf_driver_fold", "cbuf_branch_table", "cbuf_texture_handle",
+    "cbuf_texture_mask", "cbuf_all",      "storage_pointer",   "texture_type",
+    "pixel_format",   "hle_replacement",  "viewport_transform", "everything"};
+constexpr std::array<const char*, Shader::NumCbufConsumers> CbufConsumerNames{
+    "other", "driver_fold", "branch_table", "texture_handle", "texture_mask"};
+
+u32 AblationMask(size_t ablation) {
+    using Reads = VideoCommon::PredictReads;
+    constexpr u32 all_cbuf = (1U << Shader::NumCbufConsumers) - 1;
+    switch (ablation) {
+    case AblateAllCbuf:
+        return all_cbuf;
+    case AblateStoragePointer:
+        return Reads::RestoreStoragePointer;
+    case AblateTextureType:
+        return Reads::RestoreTextureType;
+    case AblatePixelFormat:
+        return Reads::RestorePixelFormat;
+    case AblateReplacement:
+        return Reads::RestoreReplacement;
+    case AblateViewport:
+        return Reads::RestoreViewport;
+    case AblateEverything:
+        return all_cbuf | Reads::RestoreStoragePointer | Reads::RestoreTextureType |
+               Reads::RestorePixelFormat | Reads::RestoreReplacement | Reads::RestoreViewport;
+    default:
+        return 1U << ablation;
+    }
+}
+
+constexpr std::array PredictTypeNames{"vertex", "fragment", "mesh", "task", "other"};
+constexpr std::array PredictVariantNames{"T", "P1", "P2", "P2i", "P2s", "P3"};
+constexpr u64 PredictSkipped = 0;
+constexpr u64 PredictFailed = 1;
+
+u8 PredictType(Shader::Stage stage) {
+    switch (stage) {
+    case Shader::Stage::VertexA:
+    case Shader::Stage::VertexB:
+        return 0;
+    case Shader::Stage::Fragment:
+        return 1;
+    case Shader::Stage::Mesh:
+        return 2;
+    case Shader::Stage::Task:
+        return 3;
+    default:
+        return 4;
+    }
+}
+
+std::string PredictCauses(const VideoCommon::PredictReads& reads) {
+    std::string causes;
+    const auto add = [&causes](u32 count, const char* name) {
+        if (count != 0) {
+            causes += causes.empty() ? "" : ",";
+            causes += fmt::format("{}:{}", name, count);
+        }
+    };
+    add(reads.texture_type, "texture_type");
+    add(reads.pixel_format_class, "pixel_format_int_float");
+    add(reads.pixel_format, "pixel_format_same_class");
+    add(reads.cbuf_value, "cbuf_value");
+    add(reads.storage_pointer, "storage_pointer");
+    add(reads.cbuf_replacement, "cbuf_replacement");
+    add(reads.viewport_transform, "viewport_transform");
+    add(reads.unrecorded, "unrecorded");
+    return causes.empty() ? "none" : causes;
+}
+} // Anonymous namespace
+
+void PipelineCache::PredictGraphicsSpirv(
+    std::span<const VideoCommon::ShaderCacheV2::LogRecord* const> plan,
+    const VideoCommon::ShaderCacheV2::LogFile& log) {
+    namespace CacheV2 = VideoCommon::ShaderCacheV2;
+    const auto begin = std::chrono::steady_clock::now();
+    std::vector<std::pair<const CacheV2::LogRecord*, GraphicsPipelineCacheKey>> work;
+    std::unordered_set<u64> seen;
+    for (const CacheV2::LogRecord* const record : plan) {
+        if (record->kind != CacheV2::RecordKind::Graphics) {
+            continue;
+        }
+        const auto key = PipelineRecordKey<GraphicsPipelineCacheKey>(record->payload);
+        if (!key || !KeyFitsDevice(*key) || !seen.insert(key->Hash()).second) {
+            continue;
+        }
+        work.emplace_back(record, *key);
+    }
+    static const VideoCommon::GuessMissing guess{};
+    // Reads the record's environments, with the one at `predicted` (if any) answering guesses.
+    const auto read_envs = [](std::span<const u8> payload, std::vector<FileEnvironment>& envs) {
+        Common::UniqueFunction<void, std::istream&, FileEnvironment> read_compute{
+            [](std::istream&, FileEnvironment) {
+                throw std::ios_base::failure("Compute pipeline in another kind of record");
+            }};
+        Common::UniqueFunction<void, std::istream&, std::vector<FileEnvironment>> read_graphics{
+            [&](std::istream& file, std::vector<FileEnvironment> read) {
+                GraphicsPipelineCacheKey read_key;
+                file.read(reinterpret_cast<char*>(&read_key), sizeof(read_key));
+                VideoCommon::CheckGraphicsRecord(read_key.unique_hashes, read.size());
+                envs = std::move(read);
+            }};
+        VideoCommon::ReadPipelinePayload(payload, read_compute, read_graphics);
+    };
+    struct Variant {
+        bool predict;
+        bool interface_;
+        bool state;
+        bool fresh;
+    };
+    static constexpr std::array<Variant, 6> variants{{
+        {false, false, false, false}, // T
+        {true, false, false, false},  // P1
+        {true, true, true, false},    // P2
+        {true, true, false, false},   // P2i
+        {true, false, true, false},   // P2s
+        {true, true, true, true},     // P3
+    }};
+    using StageFields =
+        std::array<std::array<std::string, NumPredictStateFields>, Maxwell::MaxShaderProgram>;
+    struct Extra {
+        bool infer_attributes{};  ///< PredictCapture::infer_attributes
+        u32 restore{};            ///< PredictReads::restore of the predicted environment
+        u32 state_fields{~0U};    ///< PredictCapture::state_fields
+        StageFields* fields{};    ///< Receives every stage's state fields
+        u64 program{};            ///< Key hash of the predicted stage's program
+    };
+    // EDEN_NX2_PREDICTABLE_SPIRV: the predicted stage reads constant buffer 1 from its program's
+    // game-file code (the last 0x100 bytes), not the guess.
+    const bool game_constants = std::getenv("EDEN_NX2_PREDICTABLE_SPIRV") != nullptr;
+    std::unordered_map<u64, std::span<const u8>> program_constants;
+    if (const auto* const inventory = VideoCommon::ShaderWarm::PredictInventory();
+        game_constants && inventory) {
+        for (const auto& program : *inventory) {
+            if (program.hashed && program.code.size() >= 0x100 + 128) {
+                program_constants.emplace(
+                    program.unique_hash,
+                    std::span<const u8>{program.code}.subspan(program.code.size() - 0x100));
+            }
+        }
+    }
+    std::atomic<size_t> constants_found{};
+    std::atomic<size_t> constants_missing{};
+    // Translates the record with variant `v` for the stage at environment `env_index`, and
+    // returns that stage's SPIR-V hash (or of every stage for the truth into `all`).
+    const auto run = [&](const CacheV2::LogRecord& record, const GraphicsPipelineCacheKey& key,
+                         const Variant& v, size_t env_index, size_t target,
+                         VideoCommon::PredictReads* reads, std::string& error,
+                         std::array<u64, Maxwell::MaxShaderProgram>* all,
+                         const Extra& extra = {}) -> u64 {
+        std::vector<FileEnvironment> envs;
+        PredictCapture capture;
+        capture.state_fields = extra.state_fields;
+        capture.record_fields = extra.fields != nullptr;
+        capture.infer_attributes = extra.infer_attributes;
+        try {
+            read_envs(record.payload, envs);
+            if (v.predict) {
+                reads->restore = extra.restore;
+                envs.at(env_index).SetPredict(&guess, reads);
+                if (game_constants) {
+                    if (const auto it = program_constants.find(extra.program);
+                        it != program_constants.end()) {
+                        envs.at(env_index).SetPredictProgramConstants(it->second);
+                        ++constants_found;
+                    } else {
+                        ++constants_missing;
+                    }
+                }
+                capture.target = target;
+                capture.canonical_interface = v.interface_;
+                capture.canonical_state = v.state;
+                capture.fresh_bindings = v.fresh;
+            }
+            boost::container::static_vector<Shader::Environment*, Maxwell::MaxShaderProgram>
+                env_ptrs;
+            for (auto& env : envs) {
+                env_ptrs.push_back(&env);
+            }
+            ShaderPools pools;
+            t_predict = &capture;
+            SCOPE_EXIT {
+                t_predict = nullptr;
+            };
+            CreateGraphicsPipeline(pools, key, MakeSpan(env_ptrs), nullptr, false);
+        } catch (const std::exception& e) {
+            capture.failed = true;
+            capture.error = e.what();
+        }
+        if (extra.fields) {
+            *extra.fields = capture.fields;
+        }
+        if (capture.failed) {
+            if (error.empty()) {
+                error = capture.error;
+            }
+            if (all) {
+                all->fill(PredictFailed);
+            }
+            return PredictFailed;
+        }
+        const auto hash = [](const std::vector<u32>& code) {
+            return code.empty() ? PredictSkipped
+                                : (std::max)(Common::CityHash64(
+                                                 reinterpret_cast<const char*>(code.data()),
+                                                 code.size() * sizeof(u32)),
+                                             u64{2});
+        };
+        if (all) {
+            for (size_t index = 0; index < Maxwell::MaxShaderProgram; ++index) {
+                (*all)[index] = hash(capture.spirv[index]);
+            }
+        }
+        return hash(capture.spirv[target]);
+    };
+
+    std::atomic<size_t> next{};
+    std::mutex results_mutex;
+    std::vector<PredictStage> results;
+    const size_t thread_count =
+        std::clamp<size_t>(std::thread::hardware_concurrency(), 3, 64) - 2;
+    {
+        std::vector<std::jthread> threads;
+        for (size_t t = 0; t < thread_count; ++t) {
+            threads.emplace_back([&] {
+                std::vector<PredictStage> local;
+                for (size_t item = next++; item < work.size(); item = next++) {
+                    const auto& [record, key] = work[item];
+                    std::string truth_error;
+                    std::array<u64, Maxwell::MaxShaderProgram> truth{};
+                    StageFields truth_fields;
+                    run(*record, key, variants[0], 0, 0, nullptr, truth_error, &truth,
+                        Extra{.fields = &truth_fields});
+                    std::vector<std::pair<size_t, Shader::Stage>> stages;
+                    std::vector<std::array<u64, 2>> mesh_states;
+                    try {
+                        std::vector<FileEnvironment> envs;
+                        read_envs(record->payload, envs);
+                        for (size_t index = 0, env = 0; index < Maxwell::MaxShaderProgram;
+                             ++index) {
+                            if (key.unique_hashes[index] != 0 && env < envs.size()) {
+                                const FileEnvironment& stage_env = envs[env++];
+                                stages.emplace_back(index, stage_env.ShaderStage());
+                                // ShaderCache::MeshStateHash from the recorded registers, with
+                                // the recorded pass-through header and with none
+                                std::array<u32, 3 + 20> state{};
+                                std::ranges::copy(stage_env.MeshRegisters(), state.begin());
+                                const u64 without = Common::CityHash64(
+                                    reinterpret_cast<const char*>(state.data()), sizeof(state)) | 1;
+                                std::memcpy(state.data() + 3, &stage_env.MeshPrimitiveHeader(),
+                                            (std::min)(sizeof(Shader::ProgramHeader),
+                                                       size_t{20 * sizeof(u32)}));
+                                const u64 with = Common::CityHash64(
+                                    reinterpret_cast<const char*>(state.data()), sizeof(state)) | 1;
+                                mesh_states.push_back({with, without});
+                            }
+                        }
+                    } catch (const std::exception&) {
+                    }
+                    for (size_t env_index = 0; env_index < stages.size(); ++env_index) {
+                        const auto [index, stage] = stages[env_index];
+                        // VertexA is merged into VertexB's SPIR-V.
+                        const size_t target = index == 0 ? 1 : index;
+                        PredictStage result;
+                        result.pipeline = key.Hash();
+                        result.program = key.unique_hashes[index];
+                        result.index = index;
+                        result.type = PredictType(stage);
+                        result.hashes[0] = truth[target];
+                        result.error = truth_error;
+                        result.state = truth_fields[target];
+                        result.mesh_state = mesh_states[env_index];
+                        for (size_t v = 1; v < variants.size(); ++v) {
+                            VideoCommon::PredictReads reads;
+                            result.hashes[v] = run(*record, key, variants[v], env_index, target,
+                                                   &reads, result.error, nullptr,
+                                                   Extra{.program = result.program});
+                            if (v == 1) {
+                                result.reads = reads;
+                            }
+                        }
+                        const bool truth_ok = result.hashes[0] > PredictFailed;
+                        // Vertex: default state with attribute types inferred from the program
+                        if (truth_ok && result.type == 0) {
+                            VideoCommon::PredictReads reads;
+                            std::string ignored;
+                            result.p2s_inferred =
+                                run(*record, key, variants[4], env_index, target, &reads, ignored,
+                                    nullptr,
+                                    Extra{.infer_attributes = true, .program = result.program});
+                        }
+                        // P1 ablation: the record's answers for one kind of read at a time
+                        if (truth_ok && result.hashes[1] > PredictFailed &&
+                            result.hashes[1] != result.hashes[0]) {
+                            const auto& r = result.reads;
+                            for (size_t c = 0; c < NumAblations; ++c) {
+                                bool differs = false;
+                                if (c < Shader::NumCbufConsumers) {
+                                    differs = std::ranges::any_of(
+                                        r.cbuf_reads, [c](const auto& read) {
+                                            return read.differs &&
+                                                   static_cast<size_t>(read.consumer) == c;
+                                        });
+                                } else if (c == AblateAllCbuf) {
+                                    differs = std::ranges::any_of(
+                                        r.cbuf_reads, [](const auto& read) { return read.differs; });
+                                } else if (c == AblateStoragePointer) {
+                                    differs = r.storage_pointer != 0;
+                                } else if (c == AblateTextureType) {
+                                    differs = r.texture_type != 0;
+                                } else if (c == AblatePixelFormat) {
+                                    differs = r.pixel_format != 0 || r.pixel_format_class != 0;
+                                } else if (c == AblateReplacement) {
+                                    differs = r.cbuf_replacement != 0;
+                                } else if (c == AblateViewport) {
+                                    differs = r.viewport_transform != 0;
+                                } else {
+                                    differs = true;
+                                }
+                                if (!differs) {
+                                    continue;
+                                }
+                                result.ablation_tried |= 1U << c;
+                                VideoCommon::PredictReads reads;
+                                std::string ignored;
+                                const u64 hash =
+                                    run(*record, key, variants[1], env_index, target, &reads,
+                                        ignored, nullptr,
+                                        Extra{.restore = AblationMask(c), .program = result.program});
+                                if (hash == result.hashes[0]) {
+                                    result.ablation_fixed |= 1U << c;
+                                }
+                            }
+                        }
+                        // State ablation: P1 matches, P2s doesn't
+                        if (truth_ok && result.hashes[1] == result.hashes[0] &&
+                            result.hashes[4] > PredictFailed &&
+                            result.hashes[4] != result.hashes[0]) {
+                            result.state_ablated = true;
+                            for (u32 f = 0; f < NumPredictStateFields; ++f) {
+                                std::string ignored;
+                                VideoCommon::PredictReads reads;
+                                const u64 alone =
+                                    run(*record, key, variants[4], env_index, target, &reads,
+                                        ignored, nullptr,
+                                        Extra{.state_fields = 1U << f, .program = result.program});
+                                result.state_breaks |= alone != result.hashes[0] ? 1U << f : 0;
+                                VideoCommon::PredictReads reads2;
+                                const u64 except =
+                                    run(*record, key, variants[4], env_index, target, &reads2,
+                                        ignored, nullptr,
+                                        Extra{.state_fields = ~(1U << f), .program = result.program});
+                                result.state_restores |= except == result.hashes[0] ? 1U << f : 0;
+                            }
+                        }
+                        local.push_back(std::move(result));
+                    }
+                }
+                std::scoped_lock lock{results_mutex};
+                results.insert(results.end(), std::make_move_iterator(local.begin()),
+                               std::make_move_iterator(local.end()));
+            });
+        }
+    }
+    std::ranges::sort(results, [](const PredictStage& a, const PredictStage& b) {
+        return std::tie(a.pipeline, a.index) < std::tie(b.pipeline, b.index);
+    });
+    const auto show = [](u64 hash) {
+        return hash == PredictSkipped  ? std::string{"skipped"}
+               : hash == PredictFailed ? std::string{"failed"}
+                                       : fmt::format("{:016x}", hash);
+    };
+    constexpr size_t Types = PredictTypeNames.size();
+    struct Totals {
+        size_t stages{};
+        std::array<size_t, 6> match{};   ///< Variant hash equals T (T valid)
+        std::array<size_t, 6> failed{};
+        std::array<size_t, 6> skipped{};
+        std::array<size_t, 8> causes{};  ///< Stages whose P1 differs, by cause
+        size_t p1_mismatch{};
+        size_t p1_mismatch_no_cause{};
+    };
+    std::array<Totals, Types + 1> totals{};
+    std::map<std::string, size_t> errors;
+    for (const PredictStage& r : results) {
+        LOG_INFO(Render_Vulkan,
+                 "PREDICT stage={} type={} prog={:016x} pipe={:016x} T={} P1={} P2={} P2i={} "
+                 "P2s={} P3={} causes={}{}",
+                 r.index, PredictTypeNames[r.type], r.program, r.pipeline, show(r.hashes[0]),
+                 show(r.hashes[1]), show(r.hashes[2]), show(r.hashes[3]), show(r.hashes[4]),
+                 show(r.hashes[5]), PredictCauses(r.reads),
+                 r.error.empty() ? std::string{} : fmt::format(" error=\"{}\"", r.error));
+        if (!r.error.empty()) {
+            ++errors[r.error.substr(0, 120)];
+        }
+        for (Totals* t : {&totals[r.type], &totals[Types]}) {
+            ++t->stages;
+            for (size_t v = 0; v < variants.size(); ++v) {
+                t->failed[v] += r.hashes[v] == PredictFailed;
+                t->skipped[v] += r.hashes[v] == PredictSkipped;
+                t->match[v] += r.hashes[0] > PredictFailed && r.hashes[v] == r.hashes[0];
+            }
+            if (r.hashes[0] > PredictFailed && r.hashes[1] > PredictFailed &&
+                r.hashes[1] != r.hashes[0]) {
+                ++t->p1_mismatch;
+                const std::array<u32, 8> counts{r.reads.texture_type,     r.reads.pixel_format_class,
+                                                r.reads.pixel_format,     r.reads.cbuf_value,
+                                                r.reads.storage_pointer,  r.reads.cbuf_replacement,
+                                                r.reads.viewport_transform, r.reads.unrecorded};
+                bool any{};
+                for (size_t c = 0; c < counts.size(); ++c) {
+                    t->causes[c] += counts[c] != 0;
+                    any |= counts[c] != 0;
+                }
+                t->p1_mismatch_no_cause += !any;
+            }
+        }
+    }
+    // Per program: how many distinct SPIR-V each variant gives across the program's pipelines
+    struct ProgramVariants {
+        u8 type{};
+        std::array<std::unordered_set<u64>, 6> hashes;
+        size_t pipelines{};
+        bool all_p1{true};
+        bool all_p3{true};
+    };
+    std::unordered_map<u64, ProgramVariants> programs;
+    for (const PredictStage& r : results) {
+        ProgramVariants& p = programs[r.program];
+        p.type = r.type;
+        ++p.pipelines;
+        for (size_t v = 0; v < variants.size(); ++v) {
+            p.hashes[v].insert(r.hashes[v]);
+        }
+        p.all_p1 &= r.hashes[0] > PredictFailed && r.hashes[1] == r.hashes[0];
+        p.all_p3 &= r.hashes[0] > PredictFailed && r.hashes[5] == r.hashes[0];
+    }
+    struct ProgramTotals {
+        size_t programs{};
+        size_t single_t{};
+        size_t single_p2{};
+        size_t single_p3{};
+        size_t all_p1{};
+        size_t all_p3{};
+        size_t sum_t{};
+    };
+    std::array<ProgramTotals, Types + 1> program_totals{};
+    for (const auto& [hash, p] : programs) {
+        for (ProgramTotals* t : {&program_totals[p.type], &program_totals[Types]}) {
+            ++t->programs;
+            t->single_t += p.hashes[0].size() == 1;
+            t->single_p2 += p.hashes[2].size() == 1;
+            t->single_p3 += p.hashes[5].size() == 1;
+            t->all_p1 += p.all_p1;
+            t->all_p3 += p.all_p3;
+            t->sum_t += p.hashes[0].size();
+        }
+    }
+    const auto pct = [](size_t part, size_t whole) {
+        return whole == 0 ? 0.0 : 100.0 * static_cast<double>(part) / static_cast<double>(whole);
+    };
+    for (size_t type = 0; type <= Types; ++type) {
+        const Totals& t = totals[type];
+        const ProgramTotals& p = program_totals[type];
+        const size_t valid = t.stages - t.failed[0] - t.skipped[0];
+        std::string line = fmt::format(
+            "PREDICT SUMMARY type={} stages={} truth_ok={} truth_failed={} truth_skipped={}",
+            type == Types ? "all" : PredictTypeNames[type], t.stages, valid, t.failed[0],
+            t.skipped[0]);
+        for (size_t v = 1; v < variants.size(); ++v) {
+            line += fmt::format(" {}_match={} ({:.1f}%) {}_failed={} {}_skipped={}",
+                                PredictVariantNames[v], t.match[v], pct(t.match[v], valid),
+                                PredictVariantNames[v], t.failed[v], PredictVariantNames[v],
+                                t.skipped[v]);
+        }
+        line += fmt::format(
+            " P1_mismatch={} causes: texture_type={} pixel_format_int_float={} "
+            "pixel_format_same_class={} cbuf_value={} storage_pointer={} cbuf_replacement={} "
+            "viewport_transform={} unrecorded={} no_read_differs={}",
+            t.p1_mismatch, t.causes[0], t.causes[1], t.causes[2], t.causes[3], t.causes[4],
+            t.causes[5], t.causes[6], t.causes[7], t.p1_mismatch_no_cause);
+        line += fmt::format(
+            " | programs={} with_one_T={} with_one_P2={} with_one_P3={} all_pipelines_P1==T={} "
+            "all_pipelines_P3==T={} distinct_T_total={}",
+            p.programs, p.single_t, p.single_p2, p.single_p3, p.all_p1, p.all_p3, p.sum_t);
+        LOG_INFO(Render_Vulkan, "{}", line);
+    }
+    for (const auto& [error, count] : errors) {
+        LOG_INFO(Render_Vulkan, "PREDICT ERROR count={} {}", count, error);
+    }
+
+    // P1 ablation: which kind of read, restored alone, gives the truth
+    {
+        struct AblationTotals {
+            size_t mismatches{};
+            std::array<size_t, NumAblations> tried{};
+            std::array<size_t, NumAblations> fixed{};
+            std::array<size_t, NumAblations> only_kind{}; ///< The only kind (cbuf_all excepted)
+            size_t fixed_by_none{};
+        };
+        std::array<AblationTotals, Types + 1> at{};
+        // Over every stage with a valid truth and P1: stages with a differing read per consumer,
+        // and how many of them still matched
+        std::array<std::array<size_t, Shader::NumCbufConsumers>, Types + 1> differing{};
+        std::array<std::array<size_t, Shader::NumCbufConsumers>, Types + 1> differing_matched{};
+        struct Slot {
+            size_t stages{};
+            size_t fixed_stages{}; ///< Stages this consumer's restore alone fixes
+            std::unordered_set<u32> values;
+        };
+        // Mismatching stages of a type: per consumer, (bank, offset) -> slot
+        std::array<std::array<std::map<std::pair<u32, u32>, Slot>, Shader::NumCbufConsumers>,
+                   Types + 1>
+            slots{};
+        for (const PredictStage& r : results) {
+            if (r.hashes[0] <= PredictFailed || r.hashes[1] <= PredictFailed) {
+                continue;
+            }
+            const bool mismatch = r.hashes[1] != r.hashes[0];
+            std::array<bool, Shader::NumCbufConsumers> consumer_differs{};
+            for (const auto& read : r.reads.cbuf_reads) {
+                consumer_differs[static_cast<size_t>(read.consumer)] |= read.differs;
+            }
+            for (const size_t type : {static_cast<size_t>(r.type), Types}) {
+                for (size_t c = 0; c < Shader::NumCbufConsumers; ++c) {
+                    differing[type][c] += consumer_differs[c];
+                    differing_matched[type][c] += consumer_differs[c] && !mismatch;
+                }
+            }
+            if (!mismatch) {
+                continue;
+            }
+            std::string reads_text;
+            std::set<std::tuple<size_t, u32, u32>> stage_slots;
+            for (const auto& read : r.reads.cbuf_reads) {
+                const size_t c = static_cast<size_t>(read.consumer);
+                if (!read.differs) {
+                    continue;
+                }
+                if (stage_slots.size() < 4096 && reads_text.size() < 600) {
+                    reads_text += fmt::format(" {}:c{}[{:#x}]={:#x}/{:#x}", CbufConsumerNames[c],
+                                              read.bank, read.offset, read.recorded, read.guessed);
+                }
+                if (!stage_slots.emplace(c, read.bank, read.offset).second) {
+                    continue;
+                }
+                for (const size_t type : {static_cast<size_t>(r.type), Types}) {
+                    Slot& slot = slots[type][c][{read.bank, read.offset}];
+                    ++slot.stages;
+                    slot.fixed_stages += (r.ablation_fixed >> c) & 1;
+                    if (slot.values.size() < 4096) {
+                        slot.values.insert(read.recorded);
+                    }
+                }
+            }
+            std::string fixed_text;
+            u32 kinds = 0;
+            for (size_t c = 0; c < NumAblations; ++c) {
+                if ((r.ablation_fixed >> c) & 1) {
+                    fixed_text += fmt::format("{}{}", fixed_text.empty() ? "" : ",",
+                                              PredictAblationNames[c]);
+                }
+                if (c != AblateAllCbuf && c != AblateEverything && ((r.ablation_tried >> c) & 1)) {
+                    ++kinds;
+                }
+            }
+            LOG_INFO(Render_Vulkan,
+                     "PREDICT ABLATE type={} prog={:016x} pipe={:016x} fixed_by={} reads:{}",
+                     PredictTypeNames[r.type], r.program, r.pipeline,
+                     fixed_text.empty() ? "none" : fixed_text, reads_text);
+            for (const size_t type : {static_cast<size_t>(r.type), Types}) {
+                AblationTotals& t = at[type];
+                ++t.mismatches;
+                for (size_t c = 0; c < NumAblations; ++c) {
+                    t.tried[c] += (r.ablation_tried >> c) & 1;
+                    t.fixed[c] += (r.ablation_fixed >> c) & 1;
+                    t.only_kind[c] += kinds == 1 && ((r.ablation_tried >> c) & 1) &&
+                                      c != AblateAllCbuf && c != AblateEverything;
+                }
+                t.fixed_by_none += r.ablation_fixed == 0;
+            }
+        }
+        for (size_t type = 0; type <= Types; ++type) {
+            const AblationTotals& t = at[type];
+            if (t.mismatches == 0) {
+                continue;
+            }
+            const char* const type_name = type == Types ? "all" : PredictTypeNames[type];
+            LOG_INFO(Render_Vulkan,
+                     "PREDICT ABLATION SUMMARY type={} P1_mismatches={} fixed_by_no_single_kind={}",
+                     type_name, t.mismatches, t.fixed_by_none);
+            for (size_t c = 0; c < NumAblations; ++c) {
+                LOG_INFO(Render_Vulkan,
+                         "PREDICT ABLATION type={} kind={} stages_with_differing_read={} "
+                         "fixed_by_restoring_it_alone={} only_differing_kind={}",
+                         type_name, PredictAblationNames[c], t.tried[c], t.fixed[c],
+                         t.only_kind[c]);
+            }
+            for (size_t c = 0; c < Shader::NumCbufConsumers; ++c) {
+                LOG_INFO(Render_Vulkan,
+                         "PREDICT CBUF CONSUMER type={} consumer={} stages_with_differing_read={} "
+                         "of_them_P1_still_matched={}",
+                         type_name, CbufConsumerNames[c], differing[type][c],
+                         differing_matched[type][c]);
+                std::vector<std::pair<std::pair<u32, u32>, const Slot*>> top;
+                for (const auto& [where, slot] : slots[type][c]) {
+                    top.emplace_back(where, &slot);
+                }
+                std::ranges::sort(top, [](const auto& a, const auto& b) {
+                    return a.second->stages > b.second->stages;
+                });
+                for (size_t i = 0; i < (std::min<size_t>)(top.size(), 20); ++i) {
+                    LOG_INFO(Render_Vulkan,
+                             "PREDICT CBUF TOP type={} consumer={} rank={} c{}[{:#x}] "
+                             "mismatching_stages={} fixed_by_consumer={} distinct_values={}",
+                             type_name, CbufConsumerNames[c], i + 1, top[i].first.first,
+                             top[i].first.second, top[i].second->stages,
+                             top[i].second->fixed_stages, top[i].second->values.size());
+                }
+                if (!top.empty()) {
+                    LOG_INFO(Render_Vulkan, "PREDICT CBUF SLOTS type={} consumer={} slots={}",
+                             type_name, CbufConsumerNames[c], top.size());
+                }
+            }
+        }
+    }
+    // State ablation and the values each fixed state field takes
+    {
+        struct StateTotals {
+            size_t ablated{};
+            std::array<size_t, NumPredictStateFields> breaks{};
+            std::array<size_t, NumPredictStateFields> restores{};
+            std::array<size_t, NumPredictStateFields> only_break{};
+            size_t no_single{};
+        };
+        std::array<StateTotals, Types + 1> st{};
+        for (const PredictStage& r : results) {
+            if (!r.state_ablated) {
+                continue;
+            }
+            std::string breaks;
+            std::string restores;
+            for (u32 f = 0; f < NumPredictStateFields; ++f) {
+                if ((r.state_breaks >> f) & 1) {
+                    breaks += fmt::format("{}{}={}", breaks.empty() ? "" : ",",
+                                          PredictStateFieldNames[f], r.state[f]);
+                }
+                if ((r.state_restores >> f) & 1) {
+                    restores += fmt::format("{}{}", restores.empty() ? "" : ",",
+                                            PredictStateFieldNames[f]);
+                }
+            }
+            LOG_INFO(Render_Vulkan,
+                     "PREDICT STATE type={} prog={:016x} pipe={:016x} breaks_alone={} "
+                     "restores_alone={}",
+                     PredictTypeNames[r.type], r.program, r.pipeline,
+                     breaks.empty() ? "none" : breaks, restores.empty() ? "none" : restores);
+            for (const size_t type : {static_cast<size_t>(r.type), Types}) {
+                StateTotals& t = st[type];
+                ++t.ablated;
+                for (u32 f = 0; f < NumPredictStateFields; ++f) {
+                    t.breaks[f] += (r.state_breaks >> f) & 1;
+                    t.restores[f] += (r.state_restores >> f) & 1;
+                    t.only_break[f] += r.state_breaks == (1U << f);
+                }
+                t.no_single += r.state_breaks == 0;
+            }
+        }
+        for (size_t type = 0; type <= Types; ++type) {
+            const StateTotals& t = st[type];
+            if (t.ablated == 0) {
+                continue;
+            }
+            const char* const type_name = type == Types ? "all" : PredictTypeNames[type];
+            LOG_INFO(Render_Vulkan,
+                     "PREDICT STATE SUMMARY type={} P1_match_P2s_mismatch={} no_field_breaks_alone={}",
+                     type_name, t.ablated, t.no_single);
+            for (u32 f = 0; f < NumPredictStateFields; ++f) {
+                LOG_INFO(Render_Vulkan,
+                         "PREDICT STATE FIELD type={} field={} breaks_alone={} only_field_that_breaks={} "
+                         "restores_alone={}",
+                         type_name, PredictStateFieldNames[f], t.breaks[f], t.only_break[f],
+                         t.restores[f]);
+            }
+        }
+        // Vertex: P2s with inferred attribute types
+        {
+            size_t valid{};
+            size_t p2s{};
+            size_t inferred{};
+            size_t fixed{};
+            size_t broken{};
+            std::map<std::string, size_t> remaining;
+            for (const PredictStage& r : results) {
+                if (r.type != 0 || r.hashes[0] <= PredictFailed) {
+                    continue;
+                }
+                ++valid;
+                const bool p2s_match = r.hashes[4] == r.hashes[0];
+                const bool inferred_match = r.p2s_inferred == r.hashes[0];
+                p2s += p2s_match;
+                inferred += inferred_match;
+                fixed += inferred_match && !p2s_match;
+                broken += p2s_match && !inferred_match;
+                if (!inferred_match && r.state_ablated) {
+                    ++remaining[r.state[StateAttributes]];
+                }
+            }
+            LOG_INFO(Render_Vulkan,
+                     "PREDICT ATTRIBUTE INFERENCE vertex truth_ok={} P2s_match={} "
+                     "P2s_inferred_types_match={} fixed={} broken={}",
+                     valid, p2s, inferred, fixed, broken);
+            for (const auto& [types, count] : remaining) {
+                LOG_INFO(Render_Vulkan, "PREDICT ATTRIBUTE INFERENCE miss types={} stages={}",
+                         types, count);
+            }
+        }
+        // Distinct truth values per field, over every stage with a valid truth, by type
+        for (size_t type = 0; type < Types; ++type) {
+            for (u32 f = 0; f < NumPredictStateFields; ++f) {
+                std::map<std::string, size_t> values;
+                std::unordered_map<u64, std::unordered_set<std::string>> per_program;
+                // Distinct SPIR-V-relevant values: of the stages P2s ablation flagged
+                std::map<std::string, size_t> breaking_values;
+                for (const PredictStage& r : results) {
+                    if (r.type != type || r.hashes[0] <= PredictFailed) {
+                        continue;
+                    }
+                    ++values[r.state[f]];
+                    per_program[r.program].insert(r.state[f]);
+                    if (r.state_ablated && ((r.state_breaks >> f) & 1)) {
+                        ++breaking_values[r.state[f]];
+                    }
+                }
+                if (values.empty()) {
+                    continue;
+                }
+                size_t multi = 0;
+                size_t most = 0;
+                for (const auto& [program, set] : per_program) {
+                    multi += set.size() > 1;
+                    most = (std::max)(most, set.size());
+                }
+                std::vector<std::pair<size_t, std::string>> sorted;
+                for (const auto& [value, count] : values) {
+                    sorted.emplace_back(count, value);
+                }
+                std::ranges::sort(sorted, std::greater{});
+                std::string top;
+                for (size_t i = 0; i < (std::min<size_t>)(sorted.size(), 6); ++i) {
+                    top += fmt::format(" [{}]x{}", sorted[i].second, sorted[i].first);
+                }
+                std::string breaking;
+                for (const auto& [value, count] : breaking_values) {
+                    if (breaking.size() < 400) {
+                        breaking += fmt::format(" [{}]x{}", value, count);
+                    }
+                }
+                LOG_INFO(Render_Vulkan,
+                         "PREDICT STATE VALUES type={} field={} distinct={} programs={} "
+                         "programs_with_several={} max_per_program={} top:{} | breaking_values:{}",
+                         PredictTypeNames[type], PredictStateFieldNames[f], values.size(),
+                         per_program.size(), multi, most, top, breaking);
+            }
+        }
+    }
+
+    // Inventory: the game files' graphics programs against the records
+    std::unordered_set<u64> record_hashes;
+    for (const auto& [record, key] : work) {
+        for (const u64 hash : key.unique_hashes) {
+            if (hash != 0) {
+                record_hashes.insert(hash);
+            }
+        }
+    }
+    std::unordered_set<u64> program_unique;
+    std::unordered_map<u64, u32> program_native; // native key -> stage
+    for (const CacheV2::LogRecord& record : log.parsed.live) {
+        if (record.kind != CacheV2::RecordKind::Program) {
+            continue;
+        }
+        if (auto program = CacheV2::DecodeProgram(record.payload);
+            program && program->source == CacheV2::ProgramSource::NativeGraphics) {
+            program_unique.insert(program->unique_hash);
+            program_native.emplace(Shader::Ampere::NativeProgramKey(program->native),
+                                   program->stage);
+        }
+    }
+    const auto* const inventory = VideoCommon::ShaderWarm::PredictInventory();
+    if (!inventory) {
+        LOG_INFO(Render_Vulkan, "PREDICT INVENTORY not built");
+    } else {
+        constexpr std::array stage_names{"vertex", "tess_control", "tess_eval", "geometry",
+                                         "fragment", "compute", "task", "mesh", "other"};
+        struct InventoryTotals {
+            size_t programs{};
+            size_t hashed{};
+            size_t in_pipeline_records{};
+            size_t in_program_records_unique{};
+            size_t in_program_records_native{};
+            size_t native_without_unique{};
+        };
+        std::array<InventoryTotals, stage_names.size()> inv{};
+        std::map<std::string, size_t> inv_errors;
+        std::unordered_set<u64> inventory_native;
+        std::unordered_set<u64> inventory_unique;
+        for (const auto& program : *inventory) {
+            InventoryTotals& t = inv[(std::min<size_t>)(program.stage, stage_names.size() - 1)];
+            ++t.programs;
+            if (!program.hashed) {
+                ++inv_errors[program.error];
+                continue;
+            }
+            ++t.hashed;
+            inventory_native.insert(program.native_key);
+            inventory_unique.insert(program.unique_hash);
+            const bool unique_in = program_unique.contains(program.unique_hash);
+            const bool native_in = program_native.contains(program.native_key);
+            t.in_pipeline_records += record_hashes.contains(program.unique_hash);
+            t.in_program_records_unique += unique_in;
+            t.in_program_records_native += native_in;
+            t.native_without_unique += native_in && !unique_in;
+        }
+        for (size_t stage = 0; stage < stage_names.size(); ++stage) {
+            const InventoryTotals& t = inv[stage];
+            if (t.programs == 0) {
+                continue;
+            }
+            LOG_INFO(Render_Vulkan,
+                     "PREDICT INVENTORY stage={} game_file_programs={} hashed={} "
+                     "in_pipeline_records={} not_in_pipeline_records={} "
+                     "in_program_records_by_hash={} in_program_records_by_native_key={} "
+                     "native_key_match_but_hash_differs={}",
+                     stage_names[stage], t.programs, t.hashed, t.in_pipeline_records,
+                     t.hashed - t.in_pipeline_records, t.in_program_records_unique,
+                     t.in_program_records_native, t.native_without_unique);
+        }
+        for (const auto& [error, count] : inv_errors) {
+            LOG_INFO(Render_Vulkan, "PREDICT INVENTORY not hashed: {} x{}", error, count);
+        }
+        // Mesh and task programs: RefreshStages XORs ShaderCache::MeshStateHash into their key
+        // hash. Undo it with the hash computed from the recorded registers and header.
+        for (const u8 type : {u8{2}, u8{3}}) {
+            size_t stages{};
+            size_t key_in_inventory{};
+            size_t with_header_in_inventory{};
+            size_t without_header_in_inventory{};
+            size_t with_header_in_program_records{};
+            size_t either{};
+            std::unordered_map<u64, std::unordered_set<u64>> states_per_program;
+            for (const PredictStage& r : results) {
+                if (r.type != type) {
+                    continue;
+                }
+                ++stages;
+                key_in_inventory += inventory_unique.contains(r.program);
+                const u64 with = r.program ^ r.mesh_state[0];
+                const u64 without = r.program ^ r.mesh_state[1];
+                const bool w = inventory_unique.contains(with);
+                const bool wo = inventory_unique.contains(without);
+                with_header_in_inventory += w;
+                without_header_in_inventory += wo;
+                with_header_in_program_records += program_unique.contains(with);
+                either += w || wo;
+                if (w || wo) {
+                    states_per_program[w ? with : without].insert(r.program);
+                }
+            }
+            size_t max_states{};
+            size_t several{};
+            for (const auto& [program, keys] : states_per_program) {
+                max_states = (std::max)(max_states, keys.size());
+                several += keys.size() > 1;
+            }
+            LOG_INFO(Render_Vulkan,
+                     "PREDICT MESH HASH type={} stages={} key_hash_in_game_files={} "
+                     "key_xor_mesh_state_in_game_files={} (without_header={}, either={}) "
+                     "key_xor_mesh_state_in_program_records={} programs={} "
+                     "programs_with_several_mesh_states={} max_mesh_states_per_program={}",
+                     PredictTypeNames[type], stages, key_in_inventory, with_header_in_inventory,
+                     without_header_in_inventory, either, with_header_in_program_records,
+                     states_per_program.size(), several, max_states);
+        }
+        // Branch tables (BRX): are the recorded table words a property of the program, and are
+        // they in its game-file code or control section?
+        {
+            std::unordered_map<u64, const VideoCommon::ShaderWarm::InventoryProgram*> by_hash;
+            // Game-file programs with the same key hash but other constant sections
+            std::unordered_map<u64, std::vector<const VideoCommon::ShaderWarm::InventoryProgram*>>
+                all_by_hash;
+            for (const auto& program : *inventory) {
+                if (program.hashed) {
+                    by_hash.emplace(program.unique_hash, &program);
+                    all_by_hash[program.unique_hash].push_back(&program);
+                }
+            }
+            const auto tail = [](const VideoCommon::ShaderWarm::InventoryProgram& p) {
+                return std::span<const u8>{p.code}.last((std::min<size_t>)(p.code.size(), 0x100));
+            };
+            size_t hashes_several_tails{};
+            for (const auto& [hash, list] : all_by_hash) {
+                for (const auto* other : list) {
+                    if (!std::ranges::equal(tail(*other), tail(*list.front()))) {
+                        ++hashes_several_tails;
+                        break;
+                    }
+                }
+            }
+            LOG_INFO(Render_Vulkan,
+                     "PREDICT BANK1 key_hashes={} with_several_game_file_entries_whose_last_0x100_"
+                     "bytes_differ={}",
+                     all_by_hash.size(), hashes_several_tails);
+            using Table = std::vector<std::pair<u32, u32>>; // ((bank << 24) | offset, value)
+            std::unordered_map<u64, std::set<Table>> tables;
+            size_t stages_with_brx{};
+            for (const PredictStage& r : results) {
+                std::map<u32, u32> words;
+                for (const auto& read : r.reads.cbuf_reads) {
+                    if (read.consumer == Shader::CbufConsumer::BranchTable) {
+                        words[(read.bank << 24) | read.offset] = read.recorded;
+                    }
+                }
+                if (words.empty()) {
+                    continue;
+                }
+                ++stages_with_brx;
+                tables[r.program].insert(Table(words.begin(), words.end()));
+            }
+            size_t several{};
+            size_t not_in_inventory{};
+            size_t in_code{};
+            size_t in_control{};
+            size_t nowhere{};
+            size_t too_short{};
+            std::map<std::string, size_t> placements;
+            size_t logged{};
+            for (const auto& [program, set] : tables) {
+                several += set.size() > 1;
+                const auto it = by_hash.find(program);
+                if (it == by_hash.end()) {
+                    ++not_in_inventory;
+                    continue;
+                }
+                const Table& table = *set.begin();
+                std::vector<u8> bytes;
+                for (size_t i = 0; i < table.size(); ++i) {
+                    if (i > 0 && table[i].first != table[i - 1].first + 4) {
+                        break;
+                    }
+                    for (u32 b = 0; b < 4; ++b) {
+                        bytes.push_back(static_cast<u8>(table[i].second >> (b * 8)));
+                    }
+                }
+                if (bytes.size() < 8) {
+                    ++too_short;
+                    continue;
+                }
+                const u32 first_offset = table.front().first & 0xffffff;
+                const auto find = [&bytes](const std::vector<u8>& hay) -> std::optional<size_t> {
+                    const auto pos = std::search(hay.begin(), hay.end(), bytes.begin(), bytes.end());
+                    if (pos == hay.end()) {
+                        return std::nullopt;
+                    }
+                    return static_cast<size_t>(pos - hay.begin());
+                };
+                const auto& p = *it->second;
+                std::string where;
+                if (const auto pos = find(p.code)) {
+                    ++in_code;
+                    const size_t base = *pos - first_offset;
+                    where = fmt::format("code from_end={:#x} base_mod_256={:#x}",
+                                        p.code.size() - base, base % 256);
+                } else if (const auto cpos = find(p.control)) {
+                    ++in_control;
+                    where = fmt::format("control base={:#x} control_size={:#x}",
+                                        *cpos - first_offset, p.control.size());
+                } else {
+                    ++nowhere;
+                    where = "nowhere";
+                    size_t entries_found{};
+                    for (const auto* other : all_by_hash[program]) {
+                        entries_found += find(other->code).has_value();
+                    }
+                    LOG_INFO(Render_Vulkan,
+                             "PREDICT BRX NOWHERE prog={:016x} game_file_entries={} "
+                             "entries_holding_the_table={}",
+                             program, all_by_hash[program].size(), entries_found);
+                }
+                ++placements[where];
+                if (logged++ < 40) {
+                    std::string words;
+                    for (const auto& [slot, value] : table) {
+                        words += fmt::format(" c{}[{:#x}]={:#x}", slot >> 24, slot & 0xffffff, value);
+                    }
+                    LOG_INFO(Render_Vulkan,
+                             "PREDICT BRX prog={:016x} tables={} code_size={:#x} control_size={:#x} "
+                             "{} words:{}",
+                             program, set.size(), p.code.size(), p.control.size(), where, words);
+                }
+            }
+            LOG_INFO(Render_Vulkan,
+                     "PREDICT BRX SUMMARY stages_with_branch_table={} programs={} "
+                     "programs_with_several_tables={} not_in_game_files={} table_too_short={} "
+                     "found_in_code={} found_in_control={} found_nowhere={}",
+                     stages_with_brx, tables.size(), several, not_in_inventory, too_short, in_code,
+                     in_control, nowhere);
+            std::vector<std::pair<size_t, std::string>> sorted;
+            for (const auto& [where, count] : placements) {
+                sorted.emplace_back(count, where);
+            }
+            std::ranges::sort(sorted, std::greater{});
+            for (size_t i = 0; i < (std::min<size_t>)(sorted.size(), 15); ++i) {
+                LOG_INFO(Render_Vulkan, "PREDICT BRX PLACEMENT count={} {}", sorted[i].first,
+                         sorted[i].second);
+            }
+        }
+        size_t missing{};
+        for (const auto& [native, stage] : program_native) {
+            missing += !inventory_native.contains(native);
+        }
+        LOG_INFO(Render_Vulkan,
+                 "PREDICT INVENTORY program_records={} (native graphics) not_found_in_game_files={} "
+                 "pipeline_record_program_hashes={}",
+                 program_native.size(), missing, record_hashes.size());
+    }
+    LOG_INFO(Render_Vulkan,
+             "PREDICT GAME CONSTANTS enabled={} programs_with_constants={} "
+             "predicted_translations_with_game_bank1={} without={}",
+             game_constants, program_constants.size(), constants_found.load(),
+             constants_missing.load());
+    LOG_INFO(Render_Vulkan, "PREDICT DONE {} pipelines, {} stages, {} threads, {:.1f} s",
+             work.size(), results.size(), thread_count,
+             std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count());
+}
+
+namespace {
+/// EDEN_NX2_GRAPHICS_PRECOMPILE: what the precompile leaves for the measurement
+struct PrecompileShared {
+    std::mutex mutex;
+    /// SPIR-V hashes handed to the driver (this boot, or read from the precompile's hash file)
+    std::unordered_set<u64> compiled;
+    /// SPIR-V hashes each variant produced (EDEN_NX2_PRECOMPILE_VARIANT_STATS), compiled or not
+    std::array<std::unordered_set<u64>, 5> variant_spirv;
+    /// Game-file program key hash -> ProgramStage
+    std::unordered_map<u64, u8> inventory_stage;
+    /// Each unit's game-file program hashes by key slot (mesh and task without the mesh state)
+    std::set<std::array<u64, Maxwell::MaxShaderProgram>> units;
+    /// Programs of a unit whose translation failed, with the first error
+    std::unordered_map<u64, std::string> failed_programs;
+    /// Mesh programs the records hold no mesh state for (their units were not translated)
+    std::unordered_set<u64> mesh_without_state;
+    /// The fixed states the units were built with: plain, mesh with task, mesh alone
+    std::array<std::optional<FixedPipelineState>, 3> templates;
+    /// EDEN_NX2_PRECOMPILE_PRE_LAYOUT: pre-rasterization SPIR-V set x pipeline layout built
+    std::unordered_set<u64> pre_layout;
+    /// Library classes (PrecompileClass): every library an unfiltered precompile would build,
+    /// classified the first time it is met (pre-rasterization key ^ 1, fragment SPIR-V ^ 2)
+    std::unordered_map<u64, u8> library_class;
+    /// Of those, the ones built
+    std::unordered_set<u64> library_built;
+    /// SPIR-V hashes met (what an unfiltered precompile would have compiled)
+    std::unordered_set<u64> seen_spirv;
+    bool ran{};
+};
+PrecompileShared& Precompiled() {
+    static PrecompileShared shared;
+    return shared;
+}
+
+constexpr std::array PrecompileVariantNames{"base", "inferred_attributes", "early_z",
+                                            "point_size", "convert_depth"};
+
+/// EDEN_NX2_PRECOMPILE_PHASES: what a precompile library is. Pre-rasterization: vN = a new
+/// SPIR-V set from variant N (plain vertex), vl = a known set for a new pipeline layout, m / ml the
+/// same for mesh units (task + mesh or mesh). Fragment: fN = a new SPIR-V from variant N, fm = of
+/// a mesh unit.
+enum PrecompileClass : u8 {
+    ClassNone,
+    ClassV0, ClassV1, ClassV2, ClassV3, ClassV4,
+    ClassVL,
+    ClassM,
+    ClassML,
+    ClassF0, ClassF1, ClassF2, ClassF3, ClassF4,
+    ClassFM,
+    NumPrecompileClasses,
+};
+constexpr std::array<const char*, NumPrecompileClasses> PrecompileClassNames{
+    "-", "v0", "v1", "v2", "v3", "v4", "vl", "m", "ml", "f0", "f1", "f2", "f3", "f4", "fm"};
+using PrecompileClassSet = std::bitset<NumPrecompileClasses>;
+
+/// "v0+f0+m+fm,vl+ml,v1,f1": one class set per phase; "all" = every class. Unset: one phase, all.
+std::vector<PrecompileClassSet> PrecompilePhases(const char* spec,
+                                                 std::vector<u64>* caps_mib = nullptr) {
+    PrecompileClassSet all;
+    all.set();
+    all.reset(ClassNone);
+    if (spec == nullptr) {
+        return {all};
+    }
+    std::vector<PrecompileClassSet> phases;
+    PrecompileClassSet current;
+    u64 cap = 0;
+    std::string token;
+    const auto flush_token = [&] {
+        // "<class>@<MiB>": the phase stops once the driver cache file grew by that much
+        if (const auto at = token.find('@'); at != std::string::npos) {
+            cap = std::strtoull(token.c_str() + at + 1, nullptr, 10);
+            token.resize(at);
+        }
+        if (token == "all") {
+            current |= all;
+        }
+        for (u8 c = 1; c < NumPrecompileClasses; ++c) {
+            if (token == PrecompileClassNames[c]) {
+                current.set(c);
+            }
+        }
+        token.clear();
+    };
+    for (const char* c = spec;; ++c) {
+        const bool end = *c == '\0';
+        if (*c == '+' || *c == ',' || end) {
+            flush_token();
+            if ((*c == ',' || end) && current.any()) {
+                phases.push_back(current);
+                if (caps_mib != nullptr) {
+                    caps_mib->push_back(cap);
+                }
+                current.reset();
+                cap = 0;
+            }
+            if (end) {
+                break;
+            }
+        } else if (*c != ' ') {
+            token += *c;
+        }
+    }
+    return phases;
+}
+
+std::string PrecompileClassText(const PrecompileClassSet& set) {
+    std::string text;
+    for (u8 c = 1; c < NumPrecompileClasses; ++c) {
+        if (set.test(c)) {
+            text += fmt::format("{}{}", text.empty() ? "" : "+", PrecompileClassNames[c]);
+        }
+    }
+    return text.empty() ? std::string{"none"} : text;
+}
+
+/// EDEN_NX2_PRECOMPILE_TRAIN_ONLY / EDEN_NX2_PRECOMPILE_MEASURE_HALF: a fixed half of the recorded
+/// graphics pipelines, by the lowest bit of splitmix64(GraphicsPipelineCacheKey::Hash()):
+/// false = train half, true = test half.
+/// EDEN_NX2_PRECOMPILE_MESH_STATES=files: the mesh registers as the game sets them, read from the
+/// programs' control sections (found in round 9 against every recorded mesh pipeline of OoT).
+/// Control word +0x58: threads (5:0), payload lines (31:23); +0x5c: output topology (31:24:
+/// 1 points, 2 lines, 3 triangles); +0x60: max vertices (15:0), max primitives (31:16).
+std::optional<u32> ControlWord(std::span<const u8> control, size_t offset) {
+    if (control.size() < offset + 4) {
+        return std::nullopt;
+    }
+    u32 value;
+    std::memcpy(&value, control.data() + offset, sizeof(value));
+    return value;
+}
+
+/// SET_MESH_SHADER_A and SET_MESH_SHADER_B of a mesh program
+std::optional<std::array<u32, 2>> MeshShaderRegistersFromControl(std::span<const u8> mesh) {
+    const auto threads = ControlWord(mesh, 0x58);
+    const auto topology = ControlWord(mesh, 0x5c);
+    const auto sizes = ControlWord(mesh, 0x60);
+    if (!threads || !topology || !sizes) {
+        return std::nullopt;
+    }
+    u32 topology_value;
+    switch (*topology >> 24) {
+    case 1:
+        topology_value = 0;
+        break;
+    case 2:
+        topology_value = 1;
+        break;
+    case 3:
+        topology_value = 4;
+        break;
+    default:
+        return std::nullopt;
+    }
+    const u32 vertices = *sizes & 0xffff;
+    const u32 primitives = *sizes >> 16;
+    if (vertices > 0x1ff || primitives > 0x3ff) {
+        return std::nullopt;
+    }
+    return std::array<u32, 2>{topology_value | (vertices << 4) | (primitives << 13),
+                              (*threads & 0x3f) << 20};
+}
+
+/// SET_MESH_INIT_SHADER of a task program: its threads and payload lines
+std::optional<u32> MeshInitRegisterFromControl(std::span<const u8> task) {
+    const auto word = ControlWord(task, 0x58);
+    if (!word) {
+        return std::nullopt;
+    }
+    const u32 lines = (*word >> 23) & 0x1ff;
+    return (lines << 22) | (lines << 12) | (*word & 0x3f);
+}
+
+bool IsTestRecord(u64 key_hash) {
+    u64 z = key_hash + 0x9e3779b97f4a7c15ULL;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    z ^= z >> 31;
+    return (z & 1) != 0;
+}
+
+/// ShaderCache::MeshStateHash of a recorded mesh or task environment, with its recorded
+/// pass-through header or with none
+u64 RecordedMeshStateHash(const std::array<u32, 3>& registers,
+                          const Shader::ProgramHeader& header, bool with_header) {
+    std::array<u32, 3 + 20> state{};
+    std::ranges::copy(registers, state.begin());
+    if (with_header) {
+        std::memcpy(state.data() + 3, &header,
+                    (std::min)(sizeof(Shader::ProgramHeader), size_t{20 * sizeof(u32)}));
+    }
+    return Common::CityHash64(reinterpret_cast<const char*>(state.data()), sizeof(state)) | 1;
+}
+
+void ReadGraphicsEnvs(std::span<const u8> payload, std::vector<FileEnvironment>& envs) {
+    Common::UniqueFunction<void, std::istream&, FileEnvironment> read_compute{
+        [](std::istream&, FileEnvironment) {
+            throw std::ios_base::failure("Compute pipeline in another kind of record");
+        }};
+    Common::UniqueFunction<void, std::istream&, std::vector<FileEnvironment>> read_graphics{
+        [&](std::istream& file, std::vector<FileEnvironment> read) {
+            GraphicsPipelineCacheKey read_key;
+            file.read(reinterpret_cast<char*>(&read_key), sizeof(read_key));
+            VideoCommon::CheckGraphicsRecord(read_key.unique_hashes, read.size());
+            envs = std::move(read);
+        }};
+    VideoCommon::ReadPipelinePayload(payload, read_compute, read_graphics);
+}
+
+struct MsStats {
+    size_t count{};
+    double median{};
+    double p90{};
+    double max{};
+    double total{};
+    size_t over_50{};
+};
+MsStats Summarize(std::vector<double> values) {
+    MsStats s;
+    s.count = values.size();
+    if (values.empty()) {
+        return s;
+    }
+    std::ranges::sort(values);
+    s.median = values[values.size() / 2];
+    s.p90 = values[(std::min)(values.size() - 1, values.size() * 9 / 10)];
+    s.max = values.back();
+    for (const double v : values) {
+        s.total += v;
+        s.over_50 += v > 50.0;
+    }
+    return s;
+}
+std::string ShowStats(const MsStats& s) {
+    return fmt::format("n={} med={:.2f} p90={:.2f} max={:.2f} total={:.1f}s over50ms={}", s.count,
+                       s.median, s.p90, s.max, s.total / 1000.0, s.over_50);
+}
+
+std::filesystem::path PrecompileDir(u64 title_id) {
+    return Common::FS::GetEdenPath(Common::FS::EdenPath::ShaderDir) /
+           fmt::format("{:016x}", title_id);
+}
+
+std::string ReadTextFile(const std::filesystem::path& path) {
+    std::ifstream file(path, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+}
+
+std::set<u32> PrecompileVariantList(const char* name, const char* fallback) {
+    const char* value = std::getenv(name);
+    const std::string text = value ? value : fallback;
+    std::set<u32> list;
+    for (const char c : text) {
+        if (c >= '0' && c <= '4') {
+            list.insert(static_cast<u32>(c - '0'));
+        }
+    }
+    return list;
+}
+
+using ProgramTuple = std::array<u64, Maxwell::MaxShaderProgram>;
+} // Anonymous namespace
+
+void PipelineCache::GraphicsPrecompile(
+    u64 title_id, std::span<const VideoCommon::ShaderCacheV2::LogRecord* const> plan,
+    std::stop_token stop) {
+    namespace CacheV2 = VideoCommon::ShaderCacheV2;
+    namespace ShaderWarm = VideoCommon::ShaderWarm;
+    using ShaderWarm::InventoryProgram;
+    const auto begin = std::chrono::steady_clock::now();
+    const auto seconds_since = [](std::chrono::steady_clock::time_point since) {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - since).count();
+    };
+    PrecompileShared& shared = Precompiled();
+    const bool gpl = std::getenv("EDEN_NX2_PRECOMPILE_GPL") != nullptr &&
+                     device.IsExtGraphicsPipelineLibraryEnabled();
+    const std::set<u32> compile_variants =
+        PrecompileVariantList("EDEN_NX2_PRECOMPILE_VARIANTS", "0");
+    const bool variant_stats = std::getenv("EDEN_NX2_PRECOMPILE_VARIANT_STATS") != nullptr;
+    // EDEN_NX2_PRECOMPILE_GPL_NO_RETAIN: libraries with the flags of the session's fast link
+    // (BuildFastLinkedGraphicsPipeline), without RETAIN_LINK_TIME_OPTIMIZATION_INFO.
+    const bool retain_lto = std::getenv("EDEN_NX2_PRECOMPILE_GPL_NO_RETAIN") == nullptr;
+    // EDEN_NX2_PRECOMPILE_APP_CACHE_OUT=<file>: every precompile build goes into one
+    // VkPipelineCache, whose driver data is written to <file> at the end.
+    const char* const app_cache_out = std::getenv("EDEN_NX2_PRECOMPILE_APP_CACHE_OUT");
+    // EDEN_NX2_PRECOMPILE_PRE_LAYOUT: a pre-rasterization library per (pre-rasterization SPIR-V,
+    // pipeline layout) of the units, not per SPIR-V alone. The AMD driver keys the library on the
+    // whole layout, the fragment program's bindings included (round 8).
+    const bool pre_layout = gpl && std::getenv("EDEN_NX2_PRECOMPILE_PRE_LAYOUT") != nullptr;
+    // EDEN_NX2_PRECOMPILE_MESH_STATES=files: a mesh program's states come from the game files
+    // (MeshStatesFromFiles) instead of the records.
+    const char* const mesh_states_env = std::getenv("EDEN_NX2_PRECOMPILE_MESH_STATES");
+    const bool mesh_states_from_files =
+        mesh_states_env != nullptr && std::string_view{mesh_states_env} == "files";
+    // EDEN_NX2_PRECOMPILE_PHASES: build only these library classes, one pass over the units per
+    // phase, the driver cache files' sizes logged after each (round 11 size breakdown).
+    const char* const phases_env = std::getenv("EDEN_NX2_PRECOMPILE_PHASES");
+    std::vector<u64> phase_caps_mib;
+    const std::vector<PrecompileClassSet> phases = PrecompilePhases(phases_env, &phase_caps_mib);
+    std::string variants_text;
+    for (const u32 v : compile_variants) {
+        variants_text += fmt::format("{}{}", variants_text.empty() ? "" : "+",
+                                     PrecompileVariantNames[v]);
+    }
+    // Per-title marker: game files, this build's SPIR-V emission, the driver and how it was fed.
+    const auto dir = PrecompileDir(title_id);
+    const auto marker_path = dir / "graphics-precompile.done";
+    const auto hashes_path = dir / "graphics-precompile.spirv";
+    const std::string stamp = fmt::format(
+        "graphics-precompile v1\ngame={}\nemission={:016x}\ndriver={:08x}\ndevice={:08x}\n"
+        "cache={}\nmode={}\nvariants={}\n",
+        ShaderWarm::InventoryGameIdentity(), ShaderWarm::EmissionStamp(),
+        device.GetDriverVersion(), device.GetDeviceID(), CACHE_VERSION, gpl ? "gpl" : "full",
+        variants_text) + (pre_layout ? "pre_layout=1\n" : "") +
+        (std::getenv("EDEN_NX2_PRECOMPILE_TRAIN_ONLY") != nullptr ? "train_only=1\n" : "") +
+        (mesh_states_from_files ? "mesh_states=files\n" : "") +
+        (phases_env != nullptr ? fmt::format("phases={}\n", phases_env) : std::string{});
+    // Driver cache-size guard (DriverCacheFiles; EDEN_NX2_DRIVER_CACHE_GUARD=0 turns it off): a
+    // precompile whose driver cache file wrapped since counts as evicted and runs again.
+    const char* const guard_env = std::getenv("EDEN_NX2_DRIVER_CACHE_GUARD");
+    const bool guard = guard_env == nullptr || std::string_view{guard_env} != "0";
+    const auto sidecar_path = dir / "graphics-precompile.drivercache";
+    std::vector<DriverCacheFiles::File> cache_before;
+    if (guard) {
+        cache_before = DriverCacheFiles::Scan();
+        const auto sidecar = DriverCacheFiles::ReadSidecar(sidecar_path);
+        if (sidecar && ReadTextFile(marker_path) == stamp) {
+            const DriverCacheFiles::File* const f =
+                DriverCacheFiles::Find(cache_before, sidecar->file);
+            // Sealed: the precompile left its file full (padded to the wrap size), so the driver
+            // writes everything later into a _N sibling and never into this file again.
+            const bool sealed = sidecar->size_after >= DriverCacheFiles::WrapBytes;
+            const bool wrapped = f == nullptr || (f->size >= DriverCacheFiles::WrapBytes &&
+                                                  sidecar->size_after < DriverCacheFiles::WrapBytes);
+            const u64 headroom =
+                sealed ? ~0ULL
+                : f != nullptr && !wrapped && f->used < DriverCacheFiles::WrapBytes
+                    ? DriverCacheFiles::WrapBytes - f->used
+                    : 0;
+            if (!sealed) {
+                DriverCacheFiles::GuardedFile() = sidecar->file;
+            }
+            const char* const verdict = wrapped ? "evicted"
+                                        : sealed ? "sealed"
+                                        : headroom < DriverCacheFiles::ReserveBytes() ? "low"
+                                                                                      : "ok";
+            LOG_INFO(Render_Vulkan,
+                     "DRIVER CACHE GUARD title load: file={} present={} used={} size={} | at "
+                     "precompile end used={} size={} | headroom={} MiB reserve={} MiB -> {} |{}",
+                     sidecar->file, f != nullptr, f ? f->used : 0, f ? f->size : 0,
+                     sidecar->used_after, sidecar->size_after, sealed ? 0 : headroom >> 20,
+                     DriverCacheFiles::ReserveBytes() >> 20, verdict,
+                     DriverCacheFiles::Text(cache_before));
+            if (wrapped) {
+                std::error_code ec;
+                std::filesystem::rename(marker_path, dir / "graphics-precompile.done.evicted", ec);
+                LOG_WARNING(Render_Vulkan,
+                            "DRIVER CACHE GUARD: driver cache file {} is gone or wrapped since the "
+                            "precompile (its oldest entries, the precompile's, are overwritten); "
+                            "precompiling again (marker moved aside: {})",
+                            sidecar->file, ec ? ec.message() : std::string{"ok"});
+            } else if (headroom < DriverCacheFiles::ReserveBytes()) {
+                DriverCacheFiles::LowHeadroomFlag() = true;
+                LOG_WARNING(Render_Vulkan,
+                            "DRIVER CACHE GUARD: {} MiB left in {} before the driver wraps it; "
+                            "optional driver cache writers stop",
+                            headroom >> 20, sidecar->file);
+            }
+        }
+    }
+    // EDEN_NX2_PRECOMPILE_LABEL: with a matching marker, the units are still made and translated
+    // (no driver call, no build) so that the measurement can name why a stage missed.
+    bool dry = false;
+    if (std::getenv("EDEN_NX2_PRECOMPILE_FORCE") == nullptr &&
+        ReadTextFile(marker_path) == stamp) {
+        std::ifstream file(hashes_path, std::ios::binary);
+        u64 hash;
+        std::scoped_lock lock{shared.mutex};
+        while (file.read(reinterpret_cast<char*>(&hash), sizeof(hash))) {
+            shared.compiled.insert(hash);
+        }
+        LOG_INFO(Render_Vulkan,
+                 "GRAPHICS PRECOMPILE skipped: marker matches ({} SPIR-V hashes listed), {:.3f} s",
+                 shared.compiled.size(), seconds_since(begin));
+        if (std::getenv("EDEN_NX2_PRECOMPILE_LABEL") == nullptr) {
+            return;
+        }
+        dry = true;
+        LOG_INFO(Render_Vulkan, "GRAPHICS PRECOMPILE LABEL: units translated without builds");
+    }
+    LOG_INFO(Render_Vulkan,
+             "GRAPHICS PRECOMPILE start: mode={} variants={} stats={} retain_lto={} app_cache={}",
+             gpl ? "gpl" : "full", variants_text, variant_stats, retain_lto,
+             app_cache_out ? app_cache_out : "none");
+    vk::PipelineCache app_cache;
+    if (app_cache_out != nullptr) {
+        app_cache = MeasurementPipelineCache(nullptr);
+    }
+    if (!ShaderWarm::EnsurePredictInventory()) {
+        LOG_WARNING(Render_Vulkan, "GRAPHICS PRECOMPILE: no game-file inventory");
+        return;
+    }
+    const auto inventory_done = std::chrono::steady_clock::now();
+    const std::vector<InventoryProgram>& inventory = *ShaderWarm::PredictInventory();
+    const std::vector<std::vector<u32>>& groups = *ShaderWarm::PredictGroups();
+    std::unordered_map<u64, u32> by_hash;
+    for (u32 i = 0; i < inventory.size(); ++i) {
+        if (inventory[i].hashed) {
+            by_hash.emplace(inventory[i].unique_hash, i);
+            shared.inventory_stage.emplace(inventory[i].unique_hash, inventory[i].stage);
+        }
+    }
+
+    // What the records say: the most common fixed state of plain and of mesh pipelines, the
+    // environment values the game-file programs can't tell, and the mesh states.
+    struct MeshState {
+        std::array<u32, 3> registers{};
+        Shader::ProgramHeader header{};
+        bool operator<(const MeshState& other) const {
+            return std::memcmp(this, &other, sizeof(*this)) < 0;
+        }
+    };
+    std::map<u64, std::pair<size_t, GraphicsPipelineCacheKey>> plain_states;
+    std::map<u64, std::pair<size_t, GraphicsPipelineCacheKey>> mesh_states_by_key;
+    std::map<std::pair<u32, u32>, size_t> start_addresses; // (stage, start) -> count
+    std::map<u32, size_t> texture_bounds;
+    std::map<u32, size_t> viewport_states;
+    std::unordered_map<u64, std::set<MeshState>> mesh_states;
+    std::vector<ProgramTuple> recorded_tuples;
+    std::unordered_set<u64> seen;
+    size_t mesh_unmapped{};
+    /// EDEN_NX2_PRECOMPILE_MESH_DIAG: (task program or 0, mesh program, registers) as recorded
+    std::set<std::tuple<u64, u64, std::array<u32, 3>>> recorded_mesh_pairs;
+    for (const CacheV2::LogRecord* const record : plan) {
+        if (record->kind != CacheV2::RecordKind::Graphics) {
+            continue;
+        }
+        const auto key = PipelineRecordKey<GraphicsPipelineCacheKey>(record->payload);
+        if (!key || !KeyFitsDevice(*key) || !seen.insert(key->Hash()).second) {
+            continue;
+        }
+        std::vector<FileEnvironment> envs;
+        try {
+            ReadGraphicsEnvs(record->payload, envs);
+        } catch (const std::exception&) {
+            continue;
+        }
+        ProgramTuple tuple{};
+        bool mesh = false;
+        for (size_t index = 0, env = 0; index < Maxwell::MaxShaderProgram; ++index) {
+            if (key->unique_hashes[index] == 0 || env >= envs.size()) {
+                continue;
+            }
+            FileEnvironment& stage_env = envs[env++];
+            const Shader::Stage stage = stage_env.ShaderStage();
+            ++start_addresses[{static_cast<u32>(stage), stage_env.StartAddress()}];
+            ++texture_bounds[stage_env.TextureBoundBuffer()];
+            ++viewport_states[stage_env.ReadViewportTransformState()];
+            u64 game_hash = key->unique_hashes[index];
+            if (stage == Shader::Stage::Task || stage == Shader::Stage::Mesh) {
+                mesh = true;
+                const u64 with =
+                    game_hash ^ RecordedMeshStateHash(stage_env.MeshRegisters(),
+                                                      stage_env.MeshPrimitiveHeader(), true);
+                const u64 without =
+                    game_hash ^ RecordedMeshStateHash(stage_env.MeshRegisters(),
+                                                      stage_env.MeshPrimitiveHeader(), false);
+                game_hash = by_hash.contains(with)      ? with
+                            : by_hash.contains(without) ? without
+                                                        : 0;
+                if (game_hash == 0) {
+                    ++mesh_unmapped;
+                } else if (stage == Shader::Stage::Mesh) {
+                    MeshState state;
+                    state.registers = stage_env.MeshRegisters();
+                    state.header = stage_env.MeshPrimitiveHeader();
+                    mesh_states[game_hash].insert(state);
+                }
+            }
+            tuple[index] = game_hash;
+        }
+        recorded_tuples.push_back(tuple);
+        if (mesh && !envs.empty()) {
+            const bool has_task = key->unique_hashes[3] != 0;
+            const u64 mesh_program = has_task ? tuple[3] : tuple[1];
+            const FileEnvironment& mesh_env = envs[has_task ? 1 : 0];
+            if (mesh_program != 0 && envs.size() >= (has_task ? 2U : 1U)) {
+                recorded_mesh_pairs.emplace(has_task ? tuple[1] : 0, mesh_program,
+                                            mesh_env.MeshRegisters());
+            }
+        }
+        const bool plain = key->unique_hashes[1] != 0 && key->unique_hashes[5] != 0 &&
+                           key->unique_hashes[0] == 0 && key->unique_hashes[2] == 0 &&
+                           key->unique_hashes[3] == 0 && key->unique_hashes[4] == 0;
+        if (mesh || plain) {
+            auto& states = mesh ? mesh_states_by_key : plain_states;
+            auto& entry = states[key->state.Hash() ^ (key->unique_hashes[3] != 0 ? 1 : 0)];
+            ++entry.first;
+            entry.second = *key;
+        }
+    }
+    if (plain_states.empty()) {
+        LOG_WARNING(Render_Vulkan,
+                    "GRAPHICS PRECOMPILE: no recorded plain pipeline for a template state");
+        return;
+    }
+    const auto most_state = [](const auto& states,
+                               int task) -> std::optional<GraphicsPipelineCacheKey> {
+        std::optional<GraphicsPipelineCacheKey> best;
+        size_t count = 0;
+        for (const auto& [hash, entry] : states) {
+            const bool has_task = entry.second.unique_hashes[3] != 0;
+            if ((task < 0 || has_task == (task == 1)) && entry.first > count) {
+                count = entry.first;
+                best = entry.second;
+            }
+        }
+        return best;
+    };
+    const auto most_value = [](const std::map<u32, size_t>& counts, u32 fallback) {
+        u32 value = fallback;
+        size_t count = 0;
+        for (const auto& [v, n] : counts) {
+            if (n > count) {
+                value = v;
+                count = n;
+            }
+        }
+        return value;
+    };
+    const GraphicsPipelineCacheKey plain_template = *most_state(plain_states, -1);
+    const auto mesh_task_template = most_state(mesh_states_by_key, 1);
+    const auto mesh_only_template = most_state(mesh_states_by_key, 0);
+    shared.templates[0] = plain_template.state;
+    if (mesh_task_template) {
+        shared.templates[1] = mesh_task_template->state;
+    }
+    if (mesh_only_template) {
+        shared.templates[2] = mesh_only_template->state;
+    }
+    const u32 texture_bound_default = most_value(texture_bounds, 2);
+    const u32 viewport_default = most_value(viewport_states, 1);
+    std::array<u32, 16> start_by_stage{};
+    {
+        std::array<size_t, 16> best{};
+        for (const auto& [where, n] : start_addresses) {
+            if (where.first < 16 && n > best[where.first]) {
+                best[where.first] = n;
+                start_by_stage[where.first] = where.second;
+            }
+        }
+        std::string starts;
+        for (const auto& [where, n] : start_addresses) {
+            starts += fmt::format(" stage{}:{:#x}x{}", where.first, where.second, n);
+        }
+        std::string bounds;
+        for (const auto& [value, n] : texture_bounds) {
+            bounds += fmt::format(" {}x{}", value, n);
+        }
+        std::string viewports;
+        for (const auto& [value, n] : viewport_states) {
+            viewports += fmt::format(" {}x{}", value, n);
+        }
+        size_t template_uses = 0;
+        for (const auto& [hash, entry] : plain_states) {
+            template_uses = (std::max)(template_uses, entry.first);
+        }
+        LOG_INFO(Render_Vulkan,
+                 "GRAPHICS PRECOMPILE records: pipelines={} plain_states={} (template used by {}) "
+                 "mesh_states={} mesh_programs_with_state={} mesh_stages_unmapped={} | "
+                 "start_address:{} | texture_bound:{} | viewport:{}",
+                 recorded_tuples.size(), plain_states.size(), template_uses,
+                 mesh_states_by_key.size(), mesh_states.size(), mesh_unmapped, starts, bounds,
+                 viewports);
+    }
+
+    // Units: the game files' groups as pipelines (vertex + pixel; task + mesh + pixel; mesh +
+    // pixel), keyed by their game-file program hashes per slot.
+    std::set<ProgramTuple> unit_tuples;
+    std::set<std::pair<u64, u64>> pairs; // (pre-raster program before the pixel one, pixel)
+    for (const std::vector<u32>& group : groups) {
+        std::vector<u32> vs, fs, task, mesh;
+        for (const u32 member : group) {
+            const InventoryProgram& program = inventory[member];
+            if (!program.hashed) {
+                continue;
+            }
+            switch (static_cast<ShaderWarm::ProgramStage>(program.stage)) {
+            case ShaderWarm::ProgramStage::Vertex:
+                vs.push_back(member);
+                break;
+            case ShaderWarm::ProgramStage::Fragment:
+                fs.push_back(member);
+                break;
+            case ShaderWarm::ProgramStage::Task:
+                task.push_back(member);
+                break;
+            case ShaderWarm::ProgramStage::Mesh:
+                mesh.push_back(member);
+                break;
+            default:
+                break;
+            }
+        }
+        for (const u32 f : fs) {
+            const u64 fh = inventory[f].unique_hash;
+            for (const u32 v : vs) {
+                ProgramTuple t{};
+                t[1] = inventory[v].unique_hash;
+                t[5] = fh;
+                unit_tuples.insert(t);
+                pairs.emplace(t[1], fh);
+            }
+            for (const u32 m : mesh) {
+                pairs.emplace(inventory[m].unique_hash, fh);
+                if (task.empty()) {
+                    ProgramTuple t{};
+                    t[1] = inventory[m].unique_hash;
+                    t[5] = fh;
+                    unit_tuples.insert(t);
+                }
+                for (const u32 k : task) {
+                    ProgramTuple t{};
+                    t[1] = inventory[k].unique_hash;
+                    t[3] = inventory[m].unique_hash;
+                    t[5] = fh;
+                    unit_tuples.insert(t);
+                }
+            }
+        }
+    }
+    // Pairing coverage of the records
+    {
+        size_t plain_total{}, plain_exact{}, plain_pair{}, plain_known{};
+        size_t mesh_total{}, mesh_exact{}, mesh_pair{}, mesh_known{};
+        std::set<std::pair<u64, u64>> recorded_pairs, recorded_pairs_found;
+        std::set<std::pair<u64, u64>> recorded_pairs_known;
+        for (const ProgramTuple& t : recorded_tuples) {
+            const bool is_mesh = std::ranges::any_of(t, [&](u64 h) {
+                const auto it = shared.inventory_stage.find(h);
+                return it != shared.inventory_stage.end() &&
+                       (it->second == static_cast<u8>(ShaderWarm::ProgramStage::Mesh) ||
+                        it->second == static_cast<u8>(ShaderWarm::ProgramStage::Task));
+            });
+            const bool known = std::ranges::all_of(
+                t, [&](u64 h) { return h == 0 || by_hash.contains(h); });
+            const u64 pre = t[3] != 0 ? t[3] : t[1];
+            const bool exact = unit_tuples.contains(t);
+            const bool pair = pairs.contains({pre, t[5]});
+            if (pre != 0 && t[5] != 0) {
+                recorded_pairs.emplace(pre, t[5]);
+                if (known) {
+                    recorded_pairs_known.emplace(pre, t[5]);
+                }
+                if (pair) {
+                    recorded_pairs_found.emplace(pre, t[5]);
+                }
+            }
+            (is_mesh ? mesh_total : plain_total) += 1;
+            (is_mesh ? mesh_known : plain_known) += known;
+            (is_mesh ? mesh_exact : plain_exact) += exact;
+            (is_mesh ? mesh_pair : plain_pair) += pair;
+        }
+        LOG_INFO(Render_Vulkan,
+                 "GRAPHICS PRECOMPILE PAIRING groups={} units={} game_pairs={} | plain "
+                 "pipelines={} all_programs_in_game_files={} (vertex,pixel)_in_game_groups={} "
+                 "exact_tuple={} | mesh pipelines={} all_programs_in_game_files={} "
+                 "(mesh,pixel)_in_game_groups={} exact_tuple={} | distinct recorded pairs={} "
+                 "with_known_programs={} found={}",
+                 groups.size(), unit_tuples.size(), pairs.size(), plain_total, plain_known,
+                 plain_pair, plain_exact, mesh_total, mesh_known, mesh_pair, mesh_exact,
+                 recorded_pairs.size(), recorded_pairs_known.size(),
+                 recorded_pairs_found.size());
+    }
+    // EDEN_NX2_PRECOMPILE_MESH_DIAG: where each recorded mesh state could come from in the game
+    // files: the registers' words in the program's control section or header, the pass-through
+    // header among the programs' first 0x50 bytes.
+    if (std::getenv("EDEN_NX2_PRECOMPILE_MESH_DIAG") != nullptr) {
+        std::unordered_map<u64, std::vector<u32>> by_header;
+        for (u32 i = 0; i < inventory.size(); ++i) {
+            const std::vector<u8>& code = inventory[i].code;
+            if (code.size() >= sizeof(Shader::ProgramHeader)) {
+                by_header[Common::CityHash64(reinterpret_cast<const char*>(code.data()),
+                                             sizeof(Shader::ProgramHeader))]
+                    .push_back(i);
+            }
+        }
+        std::unordered_map<u32, std::vector<u32>> groups_of;
+        for (u32 g = 0; g < groups.size(); ++g) {
+            for (const u32 m : groups[g]) {
+                groups_of[m].push_back(g);
+            }
+        }
+        const auto find_u32 = [](std::span<const u8> bytes, u32 value) {
+            std::string offsets;
+            for (size_t o = 0; o + 4 <= bytes.size(); o += 4) {
+                u32 v;
+                std::memcpy(&v, bytes.data() + o, 4);
+                if (v == value) {
+                    offsets += fmt::format("{}{:x}", offsets.empty() ? "" : ",", o);
+                }
+            }
+            return offsets.empty() ? std::string{"-"} : offsets;
+        };
+        const auto hex = [](std::span<const u8> bytes) {
+            std::string text;
+            for (size_t o = 0; o + 4 <= bytes.size(); o += 4) {
+                u32 v;
+                std::memcpy(&v, bytes.data() + o, 4);
+                text += fmt::format("{}{:08x}", text.empty() ? "" : ".", v);
+            }
+            return text;
+        };
+        const auto group_stages = [&](u32 index) {
+            std::string text;
+            for (const u32 g : groups_of[index]) {
+                text += "[";
+                for (const u32 m : groups[g]) {
+                    text += fmt::format("{}", inventory[m].stage);
+                }
+                text += "]";
+                if (text.size() > 40) {
+                    break;
+                }
+            }
+            return text;
+        };
+        size_t with_state = 0;
+        for (const auto& [hash, states] : mesh_states) {
+            const u32 index = by_hash.at(hash);
+            const InventoryProgram& program = inventory[index];
+            ++with_state;
+            for (const MeshState& state : states) {
+                const u64 header_hash = Common::CityHash64(
+                    reinterpret_cast<const char*>(&state.header), sizeof(state.header));
+                bool header_zero = true;
+                for (size_t b = 0; b < sizeof(state.header); ++b) {
+                    header_zero &= reinterpret_cast<const u8*>(&state.header)[b] == 0;
+                }
+                std::string header_source;
+                if (const auto it = by_header.find(header_hash); it != by_header.end()) {
+                    for (const u32 other : it->second) {
+                        bool same_group = false;
+                        for (const u32 g : groups_of[other]) {
+                            same_group |= std::ranges::find(groups_of[index], g) !=
+                                          groups_of[index].end();
+                        }
+                        header_source += fmt::format("{}{}{}", header_source.empty() ? "" : ",",
+                                                     inventory[other].stage,
+                                                     same_group ? "g" : "o");
+                        if (header_source.size() > 30) {
+                            break;
+                        }
+                    }
+                }
+                const std::span<const u8> control{program.control};
+                const std::span<const u8> sph =
+                    std::span<const u8>{program.code}.first(sizeof(Shader::ProgramHeader));
+                LOG_INFO(Render_Vulkan,
+                         "MESH DIAG prog={:016x} stage={} states={} regs={:08x},{:08x},{:08x} "
+                         "hdr_zero={} hdr_src={} group={} | ctrl={}B a@{} b@{} i@{} | sph a@{} "
+                         "b@{} i@{} | ctrl_hex={} | hdr_hex={}",
+                         hash, program.stage, states.size(), state.registers[0],
+                         state.registers[1], state.registers[2], header_zero,
+                         header_source.empty() ? "-" : header_source, group_stages(index),
+                         control.size(), find_u32(control, state.registers[0]),
+                         find_u32(control, state.registers[1]),
+                         find_u32(control, state.registers[2]), find_u32(sph, state.registers[0]),
+                         find_u32(sph, state.registers[1]), find_u32(sph, state.registers[2]),
+                         hex(control), header_zero ? std::string{"0"} :
+                         hex({reinterpret_cast<const u8*>(&state.header), sizeof(state.header)}));
+            }
+        }
+        size_t without = 0;
+        for (u32 i = 0; i < inventory.size(); ++i) {
+            const InventoryProgram& program = inventory[i];
+            if (!program.hashed ||
+                program.stage != static_cast<u8>(ShaderWarm::ProgramStage::Mesh) ||
+                mesh_states.contains(program.unique_hash)) {
+                continue;
+            }
+            if (++without <= 60) {
+                LOG_INFO(Render_Vulkan,
+                         "MESH DIAG unrecorded prog={:016x} group={} ctrl={}B ctrl_hex={}",
+                         program.unique_hash, group_stages(i), program.control.size(),
+                         hex(program.control));
+            }
+        }
+        LOG_INFO(Render_Vulkan, "MESH DIAG mesh programs with recorded state={} without={}",
+                 with_state, without);
+        std::set<u32> file_inits;
+        for (const InventoryProgram& program : inventory) {
+            if (program.hashed && program.stage == static_cast<u8>(ShaderWarm::ProgramStage::Task)) {
+                if (const auto init = MeshInitRegisterFromControl(program.control)) {
+                    file_inits.insert(*init);
+                }
+            }
+        }
+        std::string inits_text;
+        for (const u32 init : file_inits) {
+            inits_text += fmt::format(" {:08x}", init);
+        }
+        std::array<size_t, 6> check{}; // task pairs: n, exact; mesh-only: n, a+b, init in set
+        for (const auto& [task, mesh, registers] : recorded_mesh_pairs) {
+            const auto mesh_it = by_hash.find(mesh);
+            const auto ab = mesh_it != by_hash.end()
+                                ? MeshShaderRegistersFromControl(inventory[mesh_it->second].control)
+                                : std::nullopt;
+            if (task != 0) {
+                const auto task_it = by_hash.find(task);
+                const auto init = task_it != by_hash.end()
+                                      ? MeshInitRegisterFromControl(
+                                            inventory[task_it->second].control)
+                                      : std::nullopt;
+                ++check[0];
+                check[1] += ab && init && (*ab)[0] == registers[0] && (*ab)[1] == registers[1] &&
+                                    *init == registers[2]
+                                ? 1
+                                : 0;
+            } else {
+                ++check[2];
+                check[3] += ab && (*ab)[0] == registers[0] && (*ab)[1] == registers[1] ? 1 : 0;
+                check[4] += file_inits.contains(registers[2]) ? 1 : 0;
+            }
+        }
+        LOG_INFO(Render_Vulkan,
+                 "MESH DIAG derivation: task+mesh pairs {} of {} exact | mesh-only pairs: shader "
+                 "a+b {} of {}, init among the game files' task inits {} of {} | task inits in "
+                 "the game files:{}",
+                 check[1], check[0], check[3], check[2], check[4], check[2], inits_text);
+        for (const auto& [task, mesh, registers] : recorded_mesh_pairs) {
+            const auto task_it = by_hash.find(task);
+            const auto mesh_it = by_hash.find(mesh);
+            LOG_INFO(Render_Vulkan,
+                     "MESH DIAG pair task={:016x} mesh={:016x} regs={:08x},{:08x},{:08x} | "
+                     "task_ctrl={} | mesh_ctrl={}",
+                     task, mesh, registers[0], registers[1], registers[2],
+                     task_it != by_hash.end() ? hex(inventory[task_it->second].control)
+                                              : std::string{"-"},
+                     mesh_it != by_hash.end() ? hex(inventory[mesh_it->second].control)
+                                              : std::string{"-"});
+        }
+    }
+    if (std::getenv("EDEN_NX2_PRECOMPILE_PAIRING_ONLY") != nullptr) {
+        return;
+    }
+
+    // EDEN_NX2_PRECOMPILE_MESH_STATES=files: every task program's init register in the game files
+    std::set<u32> file_task_inits;
+    if (mesh_states_from_files) {
+        for (const InventoryProgram& program : inventory) {
+            if (program.hashed && program.stage == static_cast<u8>(ShaderWarm::ProgramStage::Task)) {
+                if (const auto init = MeshInitRegisterFromControl(program.control)) {
+                    file_task_inits.insert(*init);
+                }
+            }
+        }
+    }
+    // Expanded units: mesh units once per recorded mesh state of their mesh program.
+    struct Unit {
+        ProgramTuple programs{}; ///< Game-file hashes per slot
+        bool mesh{};
+        bool has_task{};
+        MeshState state{};
+    };
+    std::vector<Unit> units;
+    size_t mesh_units_without_state{};
+    for (const ProgramTuple& t : unit_tuples) {
+        shared.units.insert(t);
+        const u8 first_stage = inventory[by_hash.at(t[1])].stage;
+        const bool mesh = first_stage == static_cast<u8>(ShaderWarm::ProgramStage::Mesh) ||
+                          first_stage == static_cast<u8>(ShaderWarm::ProgramStage::Task);
+        if (!mesh) {
+            units.push_back({.programs = t});
+            continue;
+        }
+        const bool has_task = t[3] != 0;
+        const u64 mesh_hash = has_task ? t[3] : t[1];
+        std::set<MeshState> file_states;
+        if (mesh_states_from_files) {
+            const auto ab =
+                MeshShaderRegistersFromControl(inventory[by_hash.at(mesh_hash)].control);
+            const auto task_init =
+                has_task ? MeshInitRegisterFromControl(inventory[by_hash.at(t[1])].control)
+                         : std::nullopt;
+            if (ab && (!has_task || task_init)) {
+                // Without a task program the init register is whatever an earlier task
+                // pipeline left: each task program's value in the game files.
+                for (const u32 init : has_task ? std::set<u32>{*task_init} : file_task_inits) {
+                    MeshState state;
+                    state.registers = {(*ab)[0], (*ab)[1], init};
+                    file_states.insert(state);
+                }
+            }
+        }
+        const auto it = mesh_states.find(mesh_hash);
+        const std::set<MeshState>* const states =
+            mesh_states_from_files ? (file_states.empty() ? nullptr : &file_states)
+            : it != mesh_states.end() ? &it->second
+                                      : nullptr;
+        if (states == nullptr || (has_task ? !mesh_task_template : !mesh_only_template)) {
+            ++mesh_units_without_state;
+            shared.mesh_without_state.insert(mesh_hash);
+            continue;
+        }
+        for (const MeshState& state : *states) {
+            units.push_back({.programs = t, .mesh = true, .has_task = has_task, .state = state});
+        }
+    }
+    if (mesh_states_from_files) {
+        LOG_INFO(Render_Vulkan,
+                 "GRAPHICS PRECOMPILE mesh states from the game files: {} task inits, {} mesh "
+                 "units (records would give {} mesh programs a state)",
+                 file_task_inits.size(),
+                 std::ranges::count_if(units, [](const Unit& unit) { return unit.mesh; }),
+                 mesh_states.size());
+    }
+
+    // Lowered code per inventory program, shared by its units
+    struct Lowered {
+        std::vector<u64> code;
+        u32 texture_bound{~0U};
+        std::string error;
+    };
+    std::mutex lowered_mutex;
+    std::unordered_map<u32, std::shared_ptr<const Lowered>> lowered_cache;
+    const auto lower = [&](u32 index) -> std::shared_ptr<const Lowered> {
+        {
+            std::scoped_lock lock{lowered_mutex};
+            if (const auto it = lowered_cache.find(index); it != lowered_cache.end()) {
+                return it->second;
+            }
+        }
+        auto result = std::make_shared<Lowered>();
+        ShaderWarm::GraphicsProgramHashes hashes;
+        try {
+            if (auto error = ShaderWarm::LowerGraphicsProgram(
+                    inventory[index].code, false, 0, hashes, &result->code,
+                    &result->texture_bound)) {
+                result->error = *error;
+            }
+        } catch (const std::exception& e) {
+            result->error = e.what();
+        }
+        std::scoped_lock lock{lowered_mutex};
+        return lowered_cache.emplace(index, std::move(result)).first->second;
+    };
+    static const VideoCommon::GuessMissing guess{};
+
+    struct Totals {
+        size_t translations{};
+        size_t translate_failed{};
+        size_t skipped_all_seen{};
+        size_t builds{};
+        size_t build_failed{};
+        size_t pre_libraries{};
+        size_t fragment_libraries{};
+        size_t pre_layout_only{}; ///< Pre-rasterization libraries built for a new layout alone
+        double driver_ms{};
+        std::array<size_t, 5> variant_new{};
+        std::map<std::string, size_t> errors;
+        std::vector<double> build_ms;
+    } totals;
+    std::atomic<size_t> next{};
+    std::atomic<size_t> done{};
+    const size_t thread_count =
+        std::clamp<size_t>(std::thread::hardware_concurrency(), 3, 64) - 2;
+    const auto work_begin = std::chrono::steady_clock::now();
+    LOG_INFO(Render_Vulkan, "GRAPHICS PRECOMPILE units={} threads={}", units.size(), thread_count);
+    if (phases_env != nullptr) {
+        LOG_INFO(Render_Vulkan, "GRAPHICS PRECOMPILE DRIVER CACHE before:{}",
+                 DriverCacheFiles::Text(DriverCacheFiles::Scan()));
+    }
+    for (size_t phase = 0; phase < phases.size() && !stop.stop_requested(); ++phase) {
+        const PrecompileClassSet& phase_classes = phases[phase];
+        // "<classes>@<MiB>" (padding): stop the phase once the driver cache grew by that much
+        const u64 phase_cap =
+            phase < phase_caps_mib.size() ? phase_caps_mib[phase] << 20 : 0;
+        const auto cache_bytes = [] {
+            // File sizes only (64 MiB steps), cheap enough to poll
+            u64 total = 0;
+            std::error_code size_ec;
+            for (const auto& entry :
+                 std::filesystem::directory_iterator(DriverCacheFiles::Directory(), size_ec)) {
+                total += entry.path().extension() == ".parc" ? entry.file_size(size_ec) : 0;
+            }
+            return total;
+        };
+        const u64 phase_cache_before = phase_cap != 0 ? cache_bytes() : 0;
+        std::atomic<bool> phase_full{};
+        const auto phase_begin = std::chrono::steady_clock::now();
+        const size_t builds_before = totals.builds;
+        const double driver_before = totals.driver_ms;
+        next = 0;
+        done = 0;
+        std::vector<std::jthread> threads;
+        for (size_t t = 0; t < thread_count; ++t) {
+            threads.emplace_back([&] {
+                Totals local;
+                const auto fail_unit = [&](const Unit& unit, const std::string& error) {
+                    ++local.translate_failed;
+                    ++local.errors[error.substr(0, 100)];
+                    std::scoped_lock lock{shared.mutex};
+                    for (const u64 h : unit.programs) {
+                        if (h != 0) {
+                            shared.failed_programs.emplace(h, error);
+                        }
+                    }
+                };
+                for (size_t item = next++;
+                     item < units.size() && !stop.stop_requested() && !phase_full;
+                     item = next++) {
+                    if (phase_cap != 0 && item % 64 == 0) {
+                        if (cache_bytes() - phase_cache_before >= phase_cap) {
+                            phase_full = true;
+                            break;
+                        }
+                    }
+                    const Unit& unit = units[item];
+                    GraphicsPipelineCacheKey key = !unit.mesh       ? plain_template
+                                                   : unit.has_task ? *mesh_task_template
+                                                                   : *mesh_only_template;
+                    key.unique_hashes = {};
+                    std::vector<FileEnvironment> envs;
+                    envs.reserve(Maxwell::MaxShaderProgram);
+                    std::string error;
+                    const u64 mesh_state_hash =
+                        unit.mesh ? RecordedMeshStateHash(unit.state.registers, unit.state.header,
+                                                          true)
+                                  : 0;
+                    for (size_t slot = 0; slot < Maxwell::MaxShaderProgram && error.empty();
+                         ++slot) {
+                        const u64 h = unit.programs[slot];
+                        if (h == 0) {
+                            continue;
+                        }
+                        const u32 index = by_hash.at(h);
+                        const InventoryProgram& program = inventory[index];
+                        const auto lowered = lower(index);
+                        if (!lowered->error.empty()) {
+                            error = "lowering: " + lowered->error;
+                            break;
+                        }
+                        Shader::Stage stage{};
+                        switch (static_cast<ShaderWarm::ProgramStage>(program.stage)) {
+                        case ShaderWarm::ProgramStage::Vertex:
+                            stage = Shader::Stage::VertexB;
+                            break;
+                        case ShaderWarm::ProgramStage::Fragment:
+                            stage = Shader::Stage::Fragment;
+                            break;
+                        case ShaderWarm::ProgramStage::Task:
+                            stage = Shader::Stage::Task;
+                            break;
+                        case ShaderWarm::ProgramStage::Mesh:
+                            stage = Shader::Stage::Mesh;
+                            break;
+                        default:
+                            error = "unsupported stage";
+                            break;
+                        }
+                        if (!error.empty()) {
+                            break;
+                        }
+                        Shader::ProgramHeader sph;
+                        std::memcpy(&sph, program.code.data(), sizeof(sph));
+                        const auto tail = std::span<const u8>{program.code}.last(
+                            (std::min<size_t>)(program.code.size(), 0x100));
+                        FileEnvironment& env = envs.emplace_back();
+                        env.InitGameFileProgram(
+                            lowered->code, stage, sph,
+                            lowered->texture_bound != ~0U ? lowered->texture_bound
+                                                          : texture_bound_default,
+                            start_by_stage[static_cast<u32>(stage) & 15], viewport_default,
+                            unit.state.registers, unit.state.header, tail, &guess);
+                        key.unique_hashes[slot] =
+                            (stage == Shader::Stage::Task || stage == Shader::Stage::Mesh)
+                                ? h ^ mesh_state_hash
+                                : h;
+                    }
+                    if (!error.empty()) {
+                        fail_unit(unit, error);
+                        ++done;
+                        continue;
+                    }
+                    boost::container::static_vector<Shader::Environment*,
+                                                    Maxwell::MaxShaderProgram>
+                        env_ptrs;
+                    for (auto& env : envs) {
+                        env_ptrs.push_back(&env);
+                    }
+                    const bool has_vertex = !unit.mesh;
+                    for (u32 variant = 0; variant < 5; ++variant) {
+                        const bool compile = compile_variants.contains(variant);
+                        if (!compile && !variant_stats) {
+                            continue;
+                        }
+                        if ((variant == 1 || variant == 3) && !has_vertex) {
+                            continue;
+                        }
+                        PrecompileCapture capture;
+                        capture.canonical = true;
+                        capture.infer_attributes = variant == 1;
+                        capture.early_z = variant == 2;
+                        capture.point_size = variant == 3;
+                        // Variant 4: inferred attributes and the depth converted from -1..1
+                        capture.infer_attributes |= variant == 4;
+                        capture.convert_depth = variant == 4;
+                        std::unique_ptr<GraphicsPipeline> pipeline;
+                        std::string translate_error;
+                        try {
+                            ShaderPools pools;
+                            t_precompile = &capture;
+                            SCOPE_EXIT {
+                                t_precompile = nullptr;
+                            };
+                            pipeline = CreateGraphicsPipeline(pools, key, MakeSpan(env_ptrs),
+                                                              nullptr, false);
+                        } catch (const std::exception& e) {
+                            translate_error = e.what();
+                        }
+                        ++local.translations;
+                        if (!pipeline) {
+                            if (variant == 0) {
+                                fail_unit(unit, translate_error.empty()
+                                                    ? std::string{"no pipeline (see log)"}
+                                                    : translate_error);
+                            }
+                            continue;
+                        }
+                        bool pre_new = false;
+                        bool fragment_new = false;
+                        u8 pre_class = ClassNone;
+                        u8 fragment_class = ClassNone;
+                        {
+                            std::scoped_lock lock{shared.mutex};
+                            u64 pre_set = 0;
+                            for (size_t slot = 1; slot < Maxwell::MaxShaderProgram; ++slot) {
+                                const u64 h = capture.spirv[slot];
+                                if (h == 0) {
+                                    continue;
+                                }
+                                if (slot != 5) {
+                                    pre_set = pre_set * 0x9e3779b97f4a7c15ULL + h;
+                                }
+                                shared.variant_spirv[variant].insert(h);
+                            }
+                            if (compile && !dry) {
+                                // Classify each library the first time it is met, as an
+                                // unfiltered precompile would build it; build it when its class
+                                // is in this phase and it was not built yet.
+                                const u64 layout =
+                                    pre_layout ? reinterpret_cast<u64>(
+                                                     pipeline->PipelineLayoutHandle())
+                                               : 0;
+                                const u64 pre_key =
+                                    (pre_set ^ (layout * 0xff51afd7ed558ccdULL)) ^ 1;
+                                const u64 fragment_key = capture.spirv[5] ^ 2;
+                                bool spirv_pre_new = false;
+                                bool spirv_fragment_new = false;
+                                for (size_t slot = 1; slot < Maxwell::MaxShaderProgram;
+                                     ++slot) {
+                                    const u64 h = capture.spirv[slot];
+                                    if (h != 0 && shared.seen_spirv.insert(h).second) {
+                                        (slot == 5 ? spirv_fragment_new : spirv_pre_new) = true;
+                                        ++local.variant_new[variant];
+                                    }
+                                }
+                                if (pre_set != 0) {
+                                    auto [it, fresh] =
+                                        shared.library_class.try_emplace(pre_key, ClassNone);
+                                    if (fresh) {
+                                        const bool layout_new =
+                                            pre_layout &&
+                                            shared.pre_layout
+                                                .insert(pre_set ^
+                                                        (layout * 0xff51afd7ed558ccdULL))
+                                                .second;
+                                        it->second = static_cast<u8>(
+                                            spirv_pre_new
+                                                ? (unit.mesh ? ClassM : ClassV0 + variant)
+                                            : layout_new ? (unit.mesh ? ClassML : ClassVL)
+                                                         : ClassNone);
+                                    }
+                                    pre_class = it->second;
+                                }
+                                if (capture.spirv[5] != 0) {
+                                    auto [it, fresh] =
+                                        shared.library_class.try_emplace(fragment_key, ClassNone);
+                                    if (fresh) {
+                                        it->second = static_cast<u8>(
+                                            spirv_fragment_new
+                                                ? (unit.mesh ? ClassFM : ClassF0 + variant)
+                                                : ClassNone);
+                                    }
+                                    fragment_class = it->second;
+                                }
+                                pre_new = pre_class != ClassNone &&
+                                          phase_classes.test(pre_class) &&
+                                          shared.library_built.insert(pre_key).second;
+                                fragment_new = fragment_class != ClassNone &&
+                                               phase_classes.test(fragment_class) &&
+                                               shared.library_built.insert(fragment_key).second;
+                                for (size_t slot = 1; slot < Maxwell::MaxShaderProgram;
+                                     ++slot) {
+                                    const u64 h = capture.spirv[slot];
+                                    if (h != 0 && (slot == 5 ? fragment_new : pre_new)) {
+                                        shared.compiled.insert(h);
+                                    }
+                                }
+                                if (pre_new &&
+                                    (pre_class == ClassVL || pre_class == ClassML)) {
+                                    ++local.pre_layout_only;
+                                }
+                            }
+                        }
+                        if (!pre_new && !fragment_new) {
+                            local.skipped_all_seen += compile ? 1 : 0;
+                            continue;
+                        }
+                        PrecompileBuild::Override o;
+                        o.mode = gpl ? PrecompileBuild::Mode::Libraries
+                                     : PrecompileBuild::Mode::Full;
+                        o.build_pre_raster = pre_new;
+                        o.build_fragment = fragment_new;
+                        o.retain_lto = retain_lto;
+                        o.cache = app_cache ? *app_cache : VK_NULL_HANDLE;
+                        PrecompileBuild::t_override = &o;
+                        try {
+                            pipeline->Build();
+                        } catch (const std::exception&) {
+                        }
+                        PrecompileBuild::t_override = nullptr;
+                        ++local.builds;
+                        if (!o.ran || o.ms < 0.0) {
+                            ++local.build_failed;
+                        } else {
+                            local.driver_ms += o.ms;
+                            local.build_ms.push_back(o.ms);
+                            local.pre_libraries += gpl && pre_new ? 1 : 0;
+                            local.fragment_libraries += gpl && fragment_new ? 1 : 0;
+                        }
+                        if (PreRasterLog::Enabled()) {
+                            LOG_INFO(Render_Vulkan,
+                                     "PRECOMPILE LIBCLASS phase={} v={} mesh={} pre={} frag={} "
+                                     "spv={:016x},{:016x},{:016x},{:016x} layout={:016x} "
+                                     "fprog={:016x} ms={:.2f} fctx={}",
+                                     phase, variant, unit.mesh,
+                                     pre_new ? PrecompileClassNames[pre_class] : "-",
+                                     fragment_new ? PrecompileClassNames[fragment_class] : "-",
+                                     capture.spirv[1], capture.spirv[3], capture.spirv[4],
+                                     capture.spirv[5],
+                                     PreRasterLog::Content(
+                                         reinterpret_cast<u64>(pipeline->PipelineLayoutHandle())),
+                                     unit.programs[5], o.ms,
+                                     fragment_new ? capture.fragment_context : std::string{"-"});
+                        }
+                    }
+                    const size_t finished = ++done;
+                    if (finished % 2000 == 0) {
+                        LOG_INFO(Render_Vulkan,
+                                 "GRAPHICS PRECOMPILE progress {}/{} units, {:.1f} s", finished,
+                                 units.size(),
+                                 std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                                               work_begin)
+                                     .count());
+                    }
+                }
+                std::scoped_lock lock{shared.mutex};
+                totals.translations += local.translations;
+                totals.translate_failed += local.translate_failed;
+                totals.skipped_all_seen += local.skipped_all_seen;
+                totals.builds += local.builds;
+                totals.build_failed += local.build_failed;
+                totals.pre_libraries += local.pre_libraries;
+                totals.fragment_libraries += local.fragment_libraries;
+                totals.pre_layout_only += local.pre_layout_only;
+                totals.driver_ms += local.driver_ms;
+                for (size_t v = 0; v < 5; ++v) {
+                    totals.variant_new[v] += local.variant_new[v];
+                }
+                for (const auto& [error, count] : local.errors) {
+                    totals.errors[error] += count;
+                }
+                totals.build_ms.insert(totals.build_ms.end(), local.build_ms.begin(),
+                                       local.build_ms.end());
+            });
+        }
+        threads.clear(); // joins
+        if (phases_env != nullptr) {
+            LOG_INFO(Render_Vulkan,
+                     "GRAPHICS PRECOMPILE PHASE {} classes={} cap_mib={}{} builds={} "
+                     "driver_ms_sum={:.1f}s wall={:.1f}s | DRIVER CACHE after:{}",
+                     phase, PrecompileClassText(phase_classes), phase_cap >> 20,
+                     phase_full ? " (cap reached)" : "", totals.builds - builds_before,
+                     (totals.driver_ms - driver_before) / 1000.0, seconds_since(phase_begin),
+                     DriverCacheFiles::Text(DriverCacheFiles::Scan()));
+        }
+    }
+    shared.ran = true;
+    if (!dry) {
+        std::array<size_t, NumPrecompileClasses> classified{};
+        std::array<size_t, NumPrecompileClasses> built{};
+        for (const auto& [key, cls] : shared.library_class) {
+            ++classified[cls];
+            built[cls] += shared.library_built.contains(key) ? 1 : 0;
+        }
+        std::string text;
+        for (u8 c = 1; c < NumPrecompileClasses; ++c) {
+            if (classified[c] != 0) {
+                text += fmt::format(" {}={}/{}", PrecompileClassNames[c], built[c], classified[c]);
+            }
+        }
+        LOG_INFO(Render_Vulkan, "GRAPHICS PRECOMPILE CLASSES built/met:{} | none={}", text,
+                 classified[ClassNone]);
+    }
+    const double work_seconds = seconds_since(work_begin);
+    if (dry) {
+        LOG_INFO(Render_Vulkan,
+                 "GRAPHICS PRECOMPILE LABEL DONE units={} translations={} translate_failed={} "
+                 "{:.1f} s",
+                 units.size(), totals.translations, totals.translate_failed, work_seconds);
+        return;
+    }
+    SaveMeasurementPipelineCache(app_cache, app_cache_out);
+    std::vector<std::pair<size_t, std::string>> errors;
+    for (const auto& [error, count] : totals.errors) {
+        errors.emplace_back(count, error);
+    }
+    std::ranges::sort(errors, std::greater{});
+    for (size_t i = 0; i < (std::min<size_t>)(errors.size(), 20); ++i) {
+        LOG_INFO(Render_Vulkan, "GRAPHICS PRECOMPILE ERROR count={} {}", errors[i].first,
+                 errors[i].second);
+    }
+    std::string variant_counts;
+    for (size_t v = 0; v < 5; ++v) {
+        variant_counts += fmt::format(" {}:distinct={}/new_compiled={}", PrecompileVariantNames[v],
+                                      shared.variant_spirv[v].size(), totals.variant_new[v]);
+    }
+    LOG_INFO(Render_Vulkan,
+             "GRAPHICS PRECOMPILE DONE{} mode={} units={} (mesh units without recorded state {}) "
+             "translations={} translate_failed={} builds={} build_failed={} skipped_all_seen={} "
+             "pre_libs={} (for a new layout alone {}) frag_libs={} compiled_spirv={} |{} | "
+             "build ms {} | "
+             "driver_ms_sum={:.1f}s threads={} inventory={:.1f}s work={:.1f}s total={:.1f}s",
+             stop.stop_requested() ? " (stopped)" : "", gpl ? "gpl" : "full", units.size(),
+             mesh_units_without_state, totals.translations, totals.translate_failed,
+             totals.builds, totals.build_failed, totals.skipped_all_seen, totals.pre_libraries,
+             totals.pre_layout_only, totals.fragment_libraries, shared.compiled.size(), variant_counts,
+             ShowStats(Summarize(totals.build_ms)), totals.driver_ms / 1000.0, thread_count,
+             std::chrono::duration<double>(inventory_done - begin).count(), work_seconds,
+             seconds_since(begin));
+    if (stop.stop_requested()) {
+        return;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (guard) {
+        const auto cache_after = DriverCacheFiles::Scan();
+        u64 grown = 0;
+        if (const auto f = DriverCacheFiles::Grown(cache_before, cache_after, grown)) {
+            const DriverCacheFiles::File* const old = DriverCacheFiles::Find(cache_before, f->name);
+            DriverCacheFiles::WriteSidecar(sidecar_path,
+                                           {f->name, old ? old->used : 0, f->used, f->size});
+            const bool sealed = f->size >= DriverCacheFiles::WrapBytes;
+            if (!sealed) {
+                DriverCacheFiles::GuardedFile() = f->name;
+            }
+            const u64 headroom = f->used < DriverCacheFiles::WrapBytes
+                                     ? DriverCacheFiles::WrapBytes - f->used
+                                     : 0;
+            LOG_INFO(Render_Vulkan,
+                     "DRIVER CACHE GUARD precompile wrote {} B ({} MiB) into {}: used {} size {} "
+                     "-> headroom {} MiB (reserve {} MiB){}",
+                     grown, grown >> 20, f->name, f->used, f->size, headroom >> 20,
+                     DriverCacheFiles::ReserveBytes() >> 20,
+                     sealed ? " | file full (wrapped during the precompile): sealed, later writes "
+                              "go to a new _N file from the next process on"
+                            : "");
+            if (!sealed && headroom < DriverCacheFiles::ReserveBytes()) {
+                DriverCacheFiles::LowHeadroomFlag() = true;
+            }
+        }
+    }
+    {
+        std::ofstream file(hashes_path, std::ios::binary | std::ios::trunc);
+        for (const u64 hash : shared.compiled) {
+            file.write(reinterpret_cast<const char*>(&hash), sizeof(hash));
+        }
+    }
+    std::ofstream marker(marker_path, std::ios::binary | std::ios::trunc);
+    marker << stamp;
+}
+
+namespace {
+/// n, median, p90, max, total and the counts over 2 ms and over 50 ms
+std::string ShowStatsWide(std::vector<double> values) {
+    if (values.empty()) {
+        return "n=0";
+    }
+    std::ranges::sort(values);
+    double total = 0.0;
+    size_t over_2 = 0;
+    size_t over_50 = 0;
+    for (const double v : values) {
+        total += v;
+        over_2 += v > 2.0 ? 1 : 0;
+        over_50 += v > 50.0 ? 1 : 0;
+    }
+    return fmt::format("n={} med={:.3f} p90={:.3f} max={:.2f} total={:.1f}s over2ms={} "
+                       "over50ms={}",
+                       values.size(), values[values.size() / 2],
+                       values[(std::min)(values.size() - 1, values.size() * 9 / 10)],
+                       values.back(), total / 1000.0, over_2, over_50);
+}
+
+double NsToMs(u64 ns) {
+    return static_cast<double>(ns) / 1'000'000.0;
+}
+} // Anonymous namespace
+
+/// EDEN_NX2_PRECOMPILE_APP_CACHE_OUT / EDEN_NX2_PRECOMPILE_MEASURE_CACHE_IN/_OUT: a VkPipelineCache
+/// of the precompile or the measurement, as the driver's raw data in a file of its own.
+vk::PipelineCache PipelineCache::MeasurementPipelineCache(const char* path) {
+    std::vector<char> data;
+    double read_ms = 0.0;
+    if (path != nullptr) {
+        const auto begin = std::chrono::steady_clock::now();
+        std::ifstream file(path, std::ios::binary);
+        data.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+        read_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                            begin)
+                      .count();
+    }
+    const auto begin = std::chrono::steady_clock::now();
+    vk::PipelineCache cache = device.GetLogical().CreatePipelineCache({
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+        .pNext = nullptr,
+        .flags = 0,
+        .initialDataSize = data.size(),
+        .pInitialData = data.empty() ? nullptr : data.data(),
+    });
+    LOG_INFO(Render_Vulkan,
+             "PRECOMPILE APP CACHE created from {} ({} bytes, file read {:.1f} ms, "
+             "vkCreatePipelineCache {:.1f} ms)",
+             path ? path : "nothing", data.size(), read_ms,
+             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin)
+                 .count());
+    return cache;
+}
+
+void PipelineCache::SaveMeasurementPipelineCache(const vk::PipelineCache& cache,
+                                                 const char* path) {
+    if (!cache || path == nullptr) {
+        return;
+    }
+    const auto begin = std::chrono::steady_clock::now();
+    size_t size = 0;
+    VkResult result = cache.Read(&size, nullptr);
+    std::vector<char> data(size);
+    if (result == VK_SUCCESS && size != 0) {
+        result = cache.Read(&size, data.data());
+        data.resize(size);
+    }
+    if (result != VK_SUCCESS && result != VK_INCOMPLETE) {
+        LOG_WARNING(Render_Vulkan, "PRECOMPILE APP CACHE not saved: {}", string_VkResult(result));
+        return;
+    }
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    file.write(data.data(), static_cast<std::streamsize>(data.size()));
+    LOG_INFO(Render_Vulkan, "PRECOMPILE APP CACHE saved to {}: {} bytes ({}), {:.1f} ms", path,
+             data.size(), string_VkResult(result),
+             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin)
+                 .count());
+}
+
+void PipelineCache::MeasureRecordedBuilds(
+    std::span<const VideoCommon::ShaderCacheV2::LogRecord* const> plan, std::stop_token stop) {
+    namespace CacheV2 = VideoCommon::ShaderCacheV2;
+    const char* const limit_text = std::getenv("EDEN_NX2_PRECOMPILE_MEASURE");
+    const u64 limit_value = limit_text ? std::strtoull(limit_text, nullptr, 10) : 0;
+    const size_t limit = limit_value != 0 ? static_cast<size_t>(limit_value)
+                                          : std::numeric_limits<size_t>::max();
+    // EDEN_NX2_PRECOMPILE_MEASURE_MODE: full (default, a whole pipeline), fastlink (four GPL
+    // libraries and a fast link) or binary (the session's pipeline binary path).
+    const char* const mode_env = std::getenv("EDEN_NX2_PRECOMPILE_MEASURE_MODE");
+    const std::string mode_name = mode_env ? mode_env : "full";
+    const PrecompileBuild::Mode mode = mode_name == "fastlink" ? PrecompileBuild::Mode::FastLink
+                                       : mode_name == "binary" ? PrecompileBuild::Mode::Binary
+                                                               : PrecompileBuild::Mode::Measure;
+    // EDEN_NX2_PRECOMPILE_MEASURE_PASSES: every record built this many times, pass after pass
+    const char* const passes_env = std::getenv("EDEN_NX2_PRECOMPILE_MEASURE_PASSES");
+    const u32 passes = std::clamp<u32>(
+        passes_env ? static_cast<u32>(std::strtoul(passes_env, nullptr, 10)) : 1U, 1U, 4U);
+    const char* const cache_in = std::getenv("EDEN_NX2_PRECOMPILE_MEASURE_CACHE_IN");
+    const char* const cache_out = std::getenv("EDEN_NX2_PRECOMPILE_MEASURE_CACHE_OUT");
+    vk::PipelineCache app_cache;
+    if (cache_in != nullptr || cache_out != nullptr) {
+        app_cache = MeasurementPipelineCache(cache_in);
+    }
+    std::unique_ptr<Common::ThreadWorker> fast_link_workers;
+    if (mode == PrecompileBuild::Mode::FastLink) {
+        fast_link_workers.reset(new Common::ThreadWorker{1, "VkFastLinkMeasure", {},
+                                                         Common::ThreadPlacement::Background});
+    }
+    LOG_INFO(Render_Vulkan,
+             "PRECOMPILE MEASURE start: mode={} passes={} app_cache={} gpl={} binaries={}",
+             mode_name, passes, cache_in ? cache_in : (cache_out ? "empty" : "none"),
+             device.IsExtGraphicsPipelineLibraryEnabled(), pipeline_binaries != nullptr);
+    PrecompileShared& shared = Precompiled();
+    const bool know_units = !shared.units.empty();
+    const auto begin = std::chrono::steady_clock::now();
+    struct Measured {
+        bool mesh{};
+        bool all_hit{};
+        double ms{};
+        double wall{};
+        PrecompileBuild::Times times{};
+        std::array<double, 5> parts{};
+        double serial{};
+        bool real_path{};
+        int binary_result{-1};
+    };
+    // Fragment output interfaces (step 4): render pass formats, samples and blend attachments as
+    // the driver gets them, with the fragment programs and SPIR-V built under each.
+    struct OutputCombo {
+        std::string text;
+        size_t pipelines{};
+        size_t mesh_pipelines{};
+        std::set<u64> fragment_programs;
+        std::set<u64> fragment_spirv;
+        std::set<u64> pipelines_by_hash;
+    };
+    std::map<u64, OutputCombo> combos;
+    std::map<u64, std::set<u64>> combos_by_fragment_program;
+    std::map<std::string, size_t> render_pass_texts;
+    std::map<std::string, size_t> blend_texts;
+    size_t failed_total{};
+    size_t measured_total{};
+    for (u32 pass = 0; pass < passes && !stop.stop_requested(); ++pass) {
+        std::unordered_set<u64> seen;
+        std::vector<Measured> measured;
+        std::map<std::string, size_t> miss_reasons;
+        // Stage type (PredictTypeNames: 0 vertex, 1 fragment, 2 mesh, 3 task): stages, hits
+        std::array<std::array<size_t, 2>, 4> stage_hits{};
+        std::array<std::array<size_t, 5>, 4> variant_hits{};
+        size_t failed{};
+        const auto pass_begin = std::chrono::steady_clock::now();
+        for (const CacheV2::LogRecord* const record : plan) {
+            if (stop.stop_requested() || measured.size() >= limit) {
+                break;
+            }
+            if (record->kind != CacheV2::RecordKind::Graphics) {
+                continue;
+            }
+            const auto key = PipelineRecordKey<GraphicsPipelineCacheKey>(record->payload);
+            if (!key || !KeyFitsDevice(*key) || !seen.insert(key->Hash()).second) {
+                continue;
+            }
+            PrecompileBuild::Times times;
+            PrecompileBuild::t_times = &times;
+            SCOPE_EXIT {
+                PrecompileBuild::t_times = nullptr;
+            };
+            const auto record_begin = std::chrono::steady_clock::now();
+            std::vector<FileEnvironment> envs;
+            PrecompileCapture capture;
+            capture.record_fields = know_units;
+            std::unique_ptr<GraphicsPipeline> pipeline;
+            std::array<Shader::Stage, Maxwell::MaxShaderProgram> stages{};
+            ProgramTuple game{};
+            try {
+                {
+                    const PrecompileBuild::ScopedTime timed{&PrecompileBuild::Times::read_envs};
+                    ReadGraphicsEnvs(record->payload, envs);
+                }
+                for (size_t index = 0, env = 0; index < Maxwell::MaxShaderProgram; ++index) {
+                    if (key->unique_hashes[index] == 0 || env >= envs.size()) {
+                        continue;
+                    }
+                    FileEnvironment& e = envs[env++];
+                    stages[index] = e.ShaderStage();
+                    game[index] = key->unique_hashes[index];
+                    if (stages[index] == Shader::Stage::Task ||
+                        stages[index] == Shader::Stage::Mesh) {
+                        const u64 with =
+                            game[index] ^ RecordedMeshStateHash(e.MeshRegisters(),
+                                                                e.MeshPrimitiveHeader(), true);
+                        const u64 without =
+                            game[index] ^ RecordedMeshStateHash(e.MeshRegisters(),
+                                                                e.MeshPrimitiveHeader(), false);
+                        game[index] = shared.inventory_stage.contains(with) ? with : without;
+                    }
+                }
+                boost::container::static_vector<Shader::Environment*, Maxwell::MaxShaderProgram>
+                    env_ptrs;
+                for (auto& env : envs) {
+                    env_ptrs.push_back(&env);
+                }
+                ShaderPools pools;
+                t_precompile = &capture;
+                SCOPE_EXIT {
+                    t_precompile = nullptr;
+                };
+                pipeline = CreateGraphicsPipeline(pools, *key, MakeSpan(env_ptrs), nullptr, false);
+            } catch (const std::exception&) {
+            }
+            if (!pipeline) {
+                ++failed;
+                continue;
+            }
+            PrecompileBuild::Override o;
+            o.mode = mode;
+            o.cache = app_cache ? *app_cache : VK_NULL_HANDLE;
+            o.fragment_workers = fast_link_workers.get();
+            PrecompileBuild::t_override = &o;
+            try {
+                pipeline->Build();
+            } catch (const std::exception&) {
+            }
+            PrecompileBuild::t_override = nullptr;
+            {
+                const PrecompileBuild::ScopedTime timed{&PrecompileBuild::Times::destroy};
+                pipeline.reset();
+            }
+            const double wall = std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - record_begin)
+                                    .count();
+            PrecompileBuild::t_times = nullptr;
+            if (!o.ran || o.ms < 0.0) {
+                ++failed;
+                continue;
+            }
+            bool mesh = false;
+            bool all_hit = true;
+            std::string stage_text;
+            ProgramTuple tuple = game;
+            tuple[0] = 0;
+            for (size_t index = 1; index < Maxwell::MaxShaderProgram; ++index) {
+                const u64 h = capture.spirv[index];
+                if (h == 0) {
+                    continue;
+                }
+                const Shader::Stage stage = stages[index];
+                const size_t type = stage == Shader::Stage::Fragment ? 1
+                                    : stage == Shader::Stage::Mesh   ? 2
+                                    : stage == Shader::Stage::Task   ? 3
+                                                                     : 0;
+                mesh |= type >= 2;
+                bool hit;
+                std::string variant;
+                {
+                    std::scoped_lock lock{shared.mutex};
+                    hit = shared.compiled.contains(h);
+                    for (size_t v = 0; v < 5; ++v) {
+                        const bool in = shared.variant_spirv[v].contains(h);
+                        variant_hits[type][v] += in ? 1 : 0;
+                        if (in && v != 0 && variant.empty()) {
+                            variant = PrecompileVariantNames[v];
+                        }
+                    }
+                }
+                ++stage_hits[type][0];
+                stage_hits[type][1] += hit ? 1 : 0;
+                all_hit &= hit;
+                std::string reason;
+                if (!hit && know_units) {
+                    const u64 g = game[index];
+                    if (!shared.inventory_stage.contains(g)) {
+                        reason = "not_in_game_files";
+                    } else if (!shared.units.contains(tuple)) {
+                        reason = "combination_not_in_game_groups";
+                    } else if (shared.mesh_without_state.contains(g)) {
+                        reason = "mesh_state_unrecorded";
+                    } else if (const auto it = shared.failed_programs.find(g);
+                               it != shared.failed_programs.end()) {
+                        reason = "precompile_failed: " + it->second.substr(0, 60);
+                    } else if (!variant.empty()) {
+                        reason = "variant_" + variant;
+                    } else {
+                        std::string names;
+                        std::string values;
+                        for (size_t f = 0; f < NumPredictStateFields; ++f) {
+                            if (capture.fields[index][f] != capture.canonical_fields[index][f]) {
+                                names += fmt::format("{}{}", names.empty() ? "" : ",",
+                                                     PredictStateFieldNames[f]);
+                                values += fmt::format("{}{}={}", values.empty() ? "" : ",",
+                                                      PredictStateFieldNames[f],
+                                                      capture.fields[index][f]);
+                            }
+                        }
+                        reason = names.empty() ? std::string{"other(texture_type/partner/env)"}
+                                               : "state:" + names;
+                        if (!values.empty()) {
+                            stage_text += fmt::format(" [{}]", values);
+                        }
+                    }
+                    ++miss_reasons[fmt::format("{} {}", PredictTypeNames[type], reason)];
+                }
+                stage_text += fmt::format(" s{}:{:016x}:{}{}", index, game[index],
+                                          hit ? "hit" : "miss",
+                                          reason.empty() ? std::string{} : "(" + reason + ")");
+            }
+            if (PreRasterLog::Enabled()) {
+                // The stages' SPIR-V hashes, to match the precompile's PRECOMPILE LIBCLASS lines
+                stage_text += " spirv=";
+                for (size_t index = 1; index < Maxwell::MaxShaderProgram; ++index) {
+                    if (capture.spirv[index] != 0) {
+                        stage_text += fmt::format("{}:{:016x},", index, capture.spirv[index]);
+                    }
+                }
+            }
+            // How the pipeline's fixed state differs from the state its units were built with
+            std::string state_diff = "unknown";
+            if (const auto& t =
+                    shared.templates[!mesh ? 0 : key->unique_hashes[3] != 0 ? 1 : 2]) {
+                const FixedPipelineState& a = key->state;
+                const FixedPipelineState& b = *t;
+                state_diff.clear();
+                const auto add = [&state_diff](bool differs, const char* name) {
+                    if (differs) {
+                        state_diff += fmt::format("{}{}", state_diff.empty() ? "" : ",", name);
+                    }
+                };
+                add(a.color_formats != b.color_formats, "rt");
+                add(a.depth_format != b.depth_format || a.depth_enabled != b.depth_enabled,
+                    "depth");
+                add(a.msaa_mode != b.msaa_mode, "msaa");
+                add(a.attribute_types != b.attribute_types ||
+                        std::memcmp(&a.attributes, &b.attributes, sizeof(a.attributes)) != 0 ||
+                        a.vertex_strides != b.vertex_strides ||
+                        a.binding_divisors != b.binding_divisors,
+                    "vi");
+                add(std::memcmp(&a.attachments, &b.attachments, sizeof(a.attachments)) != 0,
+                    "blend");
+                add(a.topology != b.topology, "topology");
+                add(std::memcmp(&a.dynamic_state, &b.dynamic_state, sizeof(a.dynamic_state)) !=
+                        0,
+                    "dyn");
+                add(a.raw1 != b.raw1, "raw1");
+                add(a.raw2 != b.raw2, "raw2");
+                if (state_diff.empty()) {
+                    state_diff = a == b ? "same" : "other";
+                }
+            }
+            if (pass == 0) {
+                // The render pass as RenderPassKey makes it from the key: colour formats (raw
+                // Maxwell render target formats), depth and samples
+                std::string rp = "rt=";
+                for (size_t rt = 0; rt < key->state.color_formats.size(); ++rt) {
+                    rp += fmt::format("{}{:02x}", rt == 0 ? "" : ",", key->state.color_formats[rt]);
+                }
+                rp += fmt::format(" depth={} msaa={}",
+                                  key->state.depth_enabled != 0
+                                      ? fmt::format("{:02x}", key->state.depth_format.Value())
+                                      : std::string{"none"},
+                                  static_cast<u32>(key->state.msaa_mode.Value()));
+                OutputCombo& combo = combos[o.output_combo];
+                if (combo.text.empty()) {
+                    combo.text = rp + " | " + o.output_text;
+                }
+                ++combo.pipelines;
+                combo.mesh_pipelines += mesh ? 1 : 0;
+                combo.pipelines_by_hash.insert(key->Hash());
+                if (key->unique_hashes[5] != 0) {
+                    combo.fragment_programs.insert(key->unique_hashes[5]);
+                    combos_by_fragment_program[key->unique_hashes[5]].insert(o.output_combo);
+                }
+                if (capture.spirv[5] != 0) {
+                    combo.fragment_spirv.insert(capture.spirv[5]);
+                }
+                ++render_pass_texts[rp];
+                ++blend_texts[o.output_text];
+            }
+            const PrecompileBuild::Times& t = times;
+            const double named = NsToMs(t.read_envs + t.translate + t.emit + t.ctor + t.modules +
+                                        t.render_pass + t.make_pipeline + t.keep + t.destroy);
+            std::string parts_text;
+            if (mode == PrecompileBuild::Mode::FastLink) {
+                parts_text =
+                    fmt::format(" fast={} vi={:.3f} pre={:.3f} frag={:.3f} out={:.3f} link={:.3f} "
+                                "serial={:.3f}",
+                                o.real_path ? "real" : "serial", o.parts[0], o.parts[1],
+                                o.parts[2], o.parts[3], o.parts[4], o.serial_ms);
+            } else if (mode == PrecompileBuild::Mode::Binary) {
+                parts_text = fmt::format(" binary={}", o.binary_result == 1   ? "stored"
+                                                       : o.binary_result == 2 ? "rejected"
+                                                                              : "compiled");
+            }
+            LOG_INFO(Render_Vulkan,
+                     "PRECOMPILE MEASURE pass={} #{} pipe={:016x} half={} mesh={} ms={:.3f} "
+                     "all_hit={} state={} | wall={:.3f} read={:.3f} translate={:.3f} emit={:.3f} "
+                     "ctor={:.3f} modules={:.3f} rp={:.3f} prepare={:.3f} driver={:.3f} "
+                     "keep={:.3f} destroy={:.3f} other={:.3f}{}{}",
+                     pass, measured.size(), key->Hash(),
+                     IsTestRecord(key->Hash()) ? "test" : "train", mesh, o.ms, all_hit,
+                     state_diff, wall,
+                     NsToMs(t.read_envs), NsToMs(t.translate), NsToMs(t.emit), NsToMs(t.ctor),
+                     NsToMs(t.modules), NsToMs(t.render_pass),
+                     NsToMs(t.make_pipeline) - NsToMs(t.driver), NsToMs(t.driver),
+                     NsToMs(t.keep), NsToMs(t.destroy), wall - named, parts_text, stage_text);
+            measured.push_back({mesh, all_hit, o.ms, wall, times, o.parts, o.serial_ms,
+                                o.real_path, o.binary_result});
+        }
+        for (const bool mesh : {false, true}) {
+            std::vector<double> all, hit, miss;
+            std::array<std::vector<double>, 13> component;
+            std::array<std::vector<double>, 6> parts;
+            std::array<std::vector<double>, 3> binary;
+            size_t real_paths = 0;
+            for (const Measured& m : measured) {
+                if (m.mesh != mesh) {
+                    continue;
+                }
+                all.push_back(m.ms);
+                (m.all_hit ? hit : miss).push_back(m.ms);
+                const PrecompileBuild::Times& t = m.times;
+                const double named =
+                    NsToMs(t.read_envs + t.translate + t.emit + t.ctor + t.modules +
+                           t.render_pass + t.make_pipeline + t.keep + t.destroy);
+                const std::array<double, 13> values{
+                    m.wall,
+                    NsToMs(t.read_envs),
+                    NsToMs(t.translate),
+                    NsToMs(t.emit),
+                    NsToMs(t.ctor),
+                    NsToMs(t.modules),
+                    NsToMs(t.render_pass),
+                    NsToMs(t.make_pipeline) - NsToMs(t.driver),
+                    NsToMs(t.driver),
+                    NsToMs(t.keep),
+                    NsToMs(t.destroy),
+                    m.wall - named,
+                    m.wall - NsToMs(t.driver),
+                };
+                for (size_t c = 0; c < values.size(); ++c) {
+                    component[c].push_back(values[c]);
+                }
+                if (mode == PrecompileBuild::Mode::FastLink) {
+                    for (size_t p = 0; p < 5; ++p) {
+                        if (m.parts[p] >= 0.0) {
+                            parts[p].push_back(m.parts[p]);
+                        }
+                    }
+                    parts[5].push_back(m.serial);
+                    real_paths += m.real_path ? 1 : 0;
+                }
+                if (mode == PrecompileBuild::Mode::Binary && m.binary_result >= 0) {
+                    binary[static_cast<size_t>(m.binary_result)].push_back(m.ms);
+                }
+            }
+            LOG_INFO(Render_Vulkan,
+                     "PRECOMPILE MEASURE SUMMARY pass={} mode={} {} all: {} | all stages "
+                     "precompiled: {} | some stage not: {}",
+                     pass, mode_name, mesh ? "mesh" : "non-mesh", ShowStatsWide(all),
+                     ShowStatsWide(hit), ShowStatsWide(miss));
+            static constexpr std::array<const char*, 13> ComponentNames{
+                "wall",   "read_envs", "translate", "emit_spirv", "pipeline_ctor",
+                "shader_modules", "render_pass", "prepare", "driver_create", "keep_spirv",
+                "destroy", "other", "cpu_not_driver"};
+            for (size_t c = 0; c < component.size(); ++c) {
+                LOG_INFO(Render_Vulkan, "PRECOMPILE MEASURE COMPONENT pass={} {} {}: {}", pass,
+                         mesh ? "mesh" : "non-mesh", ComponentNames[c],
+                         ShowStatsWide(component[c]));
+            }
+            if (mode == PrecompileBuild::Mode::FastLink) {
+                static constexpr std::array<const char*, 6> PartNames{
+                    "vertex_input_lib", "pre_raster_lib", "fragment_lib", "fragment_output_lib",
+                    "fast_link", "serial_sum"};
+                for (size_t p = 0; p < parts.size(); ++p) {
+                    LOG_INFO(Render_Vulkan, "PRECOMPILE MEASURE FASTLINK pass={} {} {}: {}", pass,
+                             mesh ? "mesh" : "non-mesh", PartNames[p], ShowStatsWide(parts[p]));
+                }
+                LOG_INFO(Render_Vulkan,
+                         "PRECOMPILE MEASURE FASTLINK pass={} {} real_path={} of {} (critical "
+                         "path = 'all' above)",
+                         pass, mesh ? "mesh" : "non-mesh", real_paths, all.size());
+            }
+            if (mode == PrecompileBuild::Mode::Binary) {
+                static constexpr std::array<const char*, 3> BinaryNames{"compiled", "stored",
+                                                                        "rejected"};
+                for (size_t b = 0; b < binary.size(); ++b) {
+                    LOG_INFO(Render_Vulkan, "PRECOMPILE MEASURE BINARY pass={} {} {}: {}", pass,
+                             mesh ? "mesh" : "non-mesh", BinaryNames[b],
+                             ShowStatsWide(binary[b]));
+                }
+            }
+        }
+        for (size_t type = 0; type < 4; ++type) {
+            if (stage_hits[type][0] == 0) {
+                continue;
+            }
+            LOG_INFO(Render_Vulkan,
+                     "PRECOMPILE MEASURE HITS pass={} type={} stages={} hit={} ({:.1f}%) | in "
+                     "variant sets: base={} inferred_attributes={} early_z={} point_size={}",
+                     pass, PredictTypeNames[type], stage_hits[type][0], stage_hits[type][1],
+                     100.0 * static_cast<double>(stage_hits[type][1]) /
+                         static_cast<double>(stage_hits[type][0]),
+                     variant_hits[type][0], variant_hits[type][1], variant_hits[type][2],
+                     variant_hits[type][3]);
+        }
+        std::vector<std::pair<size_t, std::string>> reasons;
+        for (const auto& [reason, count] : miss_reasons) {
+            reasons.emplace_back(count, reason);
+        }
+        std::ranges::sort(reasons, std::greater{});
+        for (size_t i = 0; i < (std::min<size_t>)(reasons.size(), 25); ++i) {
+            LOG_INFO(Render_Vulkan, "PRECOMPILE MEASURE MISS pass={} count={} {}", pass,
+                     reasons[i].first, reasons[i].second);
+        }
+        LOG_INFO(Render_Vulkan, "PRECOMPILE MEASURE PASS DONE pass={} pipelines={} failed={} "
+                                "{:.1f} s",
+                 pass, measured.size(), failed,
+                 std::chrono::duration<double>(std::chrono::steady_clock::now() - pass_begin)
+                     .count());
+        measured_total += measured.size();
+        failed_total += failed;
+    }
+    // Step 4: the fragment output interfaces of the recorded pipelines
+    {
+        std::vector<const OutputCombo*> sorted;
+        size_t pairs = 0;
+        std::set<u64> all_fragment_programs;
+        std::set<u64> all_fragment_spirv;
+        for (const auto& [hash, combo] : combos) {
+            sorted.push_back(&combo);
+            pairs += combo.fragment_programs.size();
+            all_fragment_programs.insert(combo.fragment_programs.begin(),
+                                         combo.fragment_programs.end());
+            all_fragment_spirv.insert(combo.fragment_spirv.begin(), combo.fragment_spirv.end());
+        }
+        std::ranges::sort(sorted, [](const OutputCombo* a, const OutputCombo* b) {
+            return a->pipelines > b->pipelines;
+        });
+        std::map<size_t, size_t> per_program; // combos a fragment program is built under -> programs
+        for (const auto& [program, set] : combos_by_fragment_program) {
+            ++per_program[set.size()];
+        }
+        std::string per_program_text;
+        for (const auto& [count, programs] : per_program) {
+            per_program_text += fmt::format(" {}:{}", count, programs);
+        }
+        LOG_INFO(Render_Vulkan,
+                 "OUTPUT COMBOS distinct={} (render pass + samples + blend/write masks as given "
+                 "to the driver) render_passes={} blend_states={} fragment_programs={} "
+                 "fragment_spirv={} recorded (program, combo) pairs={} every program x every "
+                 "combo={} | combos per fragment program:{}",
+                 combos.size(), render_pass_texts.size(), blend_texts.size(),
+                 all_fragment_programs.size(), all_fragment_spirv.size(), pairs,
+                 all_fragment_programs.size() * combos.size(), per_program_text);
+        for (size_t i = 0; i < sorted.size(); ++i) {
+            LOG_INFO(Render_Vulkan,
+                     "OUTPUT COMBO #{} pipelines={} mesh={} fragment_programs={} "
+                     "fragment_spirv={} {}",
+                     i, sorted[i]->pipelines, sorted[i]->mesh_pipelines,
+                     sorted[i]->fragment_programs.size(), sorted[i]->fragment_spirv.size(),
+                     sorted[i]->text);
+        }
+        for (const auto& [text, count] : render_pass_texts) {
+            LOG_INFO(Render_Vulkan, "OUTPUT RENDER PASS pipelines={} {}", count, text);
+        }
+    }
+    SaveMeasurementPipelineCache(app_cache, cache_out);
+    LOG_INFO(Render_Vulkan,
+             "PRECOMPILE MEASURE DONE mode={} passes={} pipelines={} failed={} precompile_ran={} "
+             "known_spirv={} {:.1f} s",
+             mode_name, passes, measured_total, failed_total, shared.ran, shared.compiled.size(),
+             std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count());
+}
+
 void PipelineCache::LoadPipelinesV2(u64 title_id,
                                     std::shared_ptr<const VideoCommon::ShaderCacheV2::LogFile> log,
                                     std::stop_token stop_loading,
@@ -1557,6 +4856,13 @@ void PipelineCache::LoadPipelinesV2(u64 title_id,
     using CacheV2::RecordKind;
     using VideoCommon::ShaderJobPriority;
     auto& jobs = *shader_jobs;
+    // EDEN_NX2_NO_V2_PREBUILD: no cached pipeline is built at boot or in the background, and no
+    // compute precache runs (the precompile measurement's clean driver).
+    if (std::getenv("EDEN_NX2_NO_V2_PREBUILD") != nullptr) {
+        LOG_INFO(Render_Vulkan, "EDEN_NX2_NO_V2_PREBUILD: no cached pipeline built at boot");
+        build_at_boot = false;
+        precache = false;
+    }
     const u32 read_properties = host_info.EnvironmentReadProperties();
 
     // The boot builds (Soon), which Loading Shaders waits for, and the background prebuild. A
@@ -1702,6 +5008,64 @@ void PipelineCache::LoadPipelinesV2(u64 title_id,
     }
     for (const CacheV2::LogRecord& record : relinked_records) {
         plan.push_back(&record);
+    }
+    if (std::getenv("EDEN_NX2_PREDICT_SPIRV") != nullptr && !stop_loading.stop_requested()) {
+        PredictGraphicsSpirv(plan, *log);
+    }
+    // EDEN_NX2_GRAPHICS_PRECOMPILE: the game files' graphics programs, compiled by the driver
+    // before the game starts. EDEN_NX2_PRECOMPILE_MEASURE=<count> then builds the recorded
+    // pipelines (all with 0) one at a time and logs each build's time.
+    // EDEN_NX2_PRECOMPILE_TRAIN_ONLY: the precompile reads the train half of the graphics records
+    // only (IsTestRecord). EDEN_NX2_PRECOMPILE_MEASURE_HALF=test: the measurement builds the test
+    // half only; =test_first: the test half, then the train half.
+    std::vector<const CacheV2::LogRecord*> precompile_plan;
+    std::vector<const CacheV2::LogRecord*> measure_plan;
+    const bool train_only = std::getenv("EDEN_NX2_PRECOMPILE_TRAIN_ONLY") != nullptr;
+    const char* const measure_half = std::getenv("EDEN_NX2_PRECOMPILE_MEASURE_HALF");
+    if (train_only || measure_half != nullptr) {
+        std::vector<const CacheV2::LogRecord*> train;
+        std::vector<const CacheV2::LogRecord*> test;
+        for (const CacheV2::LogRecord* const record : plan) {
+            if (record->kind != RecordKind::Graphics) {
+                continue;
+            }
+            const auto key = PipelineRecordKey<GraphicsPipelineCacheKey>(record->payload);
+            if (key) {
+                (IsTestRecord(key->Hash()) ? test : train).push_back(record);
+            }
+        }
+        precompile_plan = train_only ? train : plan;
+        if (measure_half != nullptr && std::string_view{measure_half} == "test") {
+            measure_plan = test;
+        } else if (measure_half != nullptr && std::string_view{measure_half} == "test_first") {
+            measure_plan = test;
+            measure_plan.insert(measure_plan.end(), train.begin(), train.end());
+        } else {
+            measure_plan = plan;
+        }
+        LOG_INFO(Render_Vulkan,
+                 "PRECOMPILE SPLIT graphics records train={} test={} | precompile reads {} "
+                 "records, measurement {} ({})",
+                 train.size(), test.size(), precompile_plan.size(), measure_plan.size(),
+                 measure_half ? measure_half : "all");
+    } else {
+        precompile_plan = plan;
+        measure_plan = plan;
+    }
+    if (std::getenv("EDEN_NX2_GRAPHICS_PRECOMPILE") != nullptr && !stop_loading.stop_requested()) {
+        GraphicsPrecompile(title_id, precompile_plan, stop_loading);
+    }
+    if (std::getenv("EDEN_NX2_PRECOMPILE_MEASURE") != nullptr && !stop_loading.stop_requested()) {
+        MeasureRecordedBuilds(measure_plan, stop_loading);
+    }
+    LibraryBinaries::Save();
+    // EDEN_NX2_PRECOMPILE_HOLD: the load waits here after the precompile and the measurement,
+    // so that no game pipeline reaches the driver's cache before the process is ended.
+    if (std::getenv("EDEN_NX2_PRECOMPILE_HOLD") != nullptr) {
+        LOG_INFO(Render_Vulkan, "PRECOMPILE HOLD: the load waits until it is stopped");
+        while (!stop_loading.stop_requested()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds{100});
+        }
     }
 
     size_t graphics_records = 0;
@@ -3084,6 +6448,8 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
             Shader::Maxwell::Flow::CFG cfg(env, pools.flow_block, cfg_offset, index == 0);
             return TranslateProgram(pools.inst, pools.block, env, cfg, host_info);
         };
+        std::optional<PrecompileBuild::ScopedTime> timed_translate;
+        timed_translate.emplace(&PrecompileBuild::Times::translate);
         if (!uses_vertex_a || index != 1) {
             // Normal path
             programs[index] = translate();
@@ -3096,6 +6462,7 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
             // one stage.
             Shader::Optimization::LimitSampledTextureArrays(programs[index], host_info);
         }
+        timed_translate.reset();
 
         if (device.GetDriverID() != VK_DRIVER_ID_NVIDIA_PROPRIETARY && Shader::Optimization::HasBrokenPattern(programs[index])) {
             LOG_WARNING(Render_Vulkan, "0x{:016x}: Skipping shader with known issues", key.unique_hashes[index]);
@@ -3428,7 +6795,40 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
             runtime_info.primitive_id_location = mesh_emulation->primitive_id_location;
             runtime_info.mesh_primitive_id_base = mesh_emulation->primitive_id_base;
         }
+        const bool predict_target = t_predict != nullptr && index == t_predict->target;
+        if (t_predict != nullptr && t_predict->record_fields) {
+            t_predict->fields[index] = StateFieldText(runtime_info, program);
+        }
+        if (predict_target) {
+            CanonicalRuntimeInfo(runtime_info, program, *t_predict);
+        }
+        if (t_precompile != nullptr) {
+            PredictCapture canonical_capture;
+            canonical_capture.canonical_state = true;
+            canonical_capture.infer_attributes = t_precompile->infer_attributes;
+            if (t_precompile->record_fields) {
+                t_precompile->fields[index] = StateFieldText(runtime_info, program);
+                Shader::RuntimeInfo canonical_info = runtime_info;
+                CanonicalRuntimeInfo(canonical_info, program, canonical_capture);
+                t_precompile->canonical_fields[index] = StateFieldText(canonical_info, program);
+            }
+            if (t_precompile->canonical) {
+                CanonicalRuntimeInfo(runtime_info, program, canonical_capture);
+                runtime_info.force_early_z = t_precompile->early_z;
+                if (t_precompile->point_size && program.stage == Shader::Stage::VertexB) {
+                    runtime_info.fixed_state_point_size = 1.0f;
+                }
+                if (t_precompile->convert_depth && (program.stage == Shader::Stage::VertexB ||
+                                                    program.stage == Shader::Stage::Mesh)) {
+                    runtime_info.convert_depth_mode = true;
+                }
+            }
+        }
         ConvertLegacyToGeneric(program, runtime_info);
+        if (t_precompile != nullptr && program.stage == Shader::Stage::Fragment &&
+            PreRasterLog::Enabled()) {
+            t_precompile->fragment_context = FragmentContextText(runtime_info, program, binding);
+        }
         if (index == static_cast<size_t>(Maxwell::ShaderType::Geometry)) {
             PruneUnreadGeometryOutputs(
                 program, programs[static_cast<size_t>(Maxwell::ShaderType::Pixel)], key,
@@ -3451,13 +6851,27 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
             if (VideoCommon::Nx2Perf::Verify()) {
                 reference_spirv[stage_index] = EmitSPIRV(profile, runtime_info, program, binding);
             }
+        } else if (t_predict != nullptr) {
+            // Without a pipeline: the SPIR-V alone, kept for the diagnostic.
+            Shader::Backend::Bindings fresh;
+            Shader::Backend::Bindings& used =
+                predict_target && t_predict->fresh_bindings ? fresh : binding;
+            stage_spirv[stage_index] = EmitPipelineShader(profile, runtime_info, program, used,
+                                                          key.unique_hashes[index]);
+            t_predict->spirv[index] = stage_spirv[stage_index];
         } else {
             const auto begin = std::chrono::steady_clock::now();
+            std::optional<PrecompileBuild::ScopedTime> timed_emit;
+            timed_emit.emplace(&PrecompileBuild::Times::emit);
             stage_spirv[stage_index] = EmitStageSpirv(device, profile, runtime_info, program,
                                                       binding, key.unique_hashes[index],
                                                       stage_index);
+            timed_emit.reset();
             if (build_in_parallel) {
                 AddRuntimeSpirvTime(0, begin);
+            }
+            if (t_precompile != nullptr) {
+                t_precompile->spirv[index] = SpirvHash(stage_spirv[stage_index]);
             }
         }
         previous_stage = &program;
@@ -3500,6 +6914,9 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
             return spirv;
         };
     }
+    if (t_predict != nullptr) {
+        return nullptr;
+    }
     static_assert(VideoCommon::EvictedPointerSlots::NumPrograms == Maxwell::MaxShaderProgram);
     VideoCommon::EvictedPointerSlots::Slots mapped_pointers;
     for (size_t index = 0, mapped_env = 0; index < Maxwell::MaxShaderProgram; ++index) {
@@ -3507,6 +6924,8 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
             mapped_pointers[index] = envs[mapped_env++]->MappedStoragePointerKeys();
         }
     }
+    std::optional<PrecompileBuild::ScopedTime> timed_ctor;
+    timed_ctor.emplace(&PrecompileBuild::Times::ctor);
     auto pipeline = std::make_unique<GraphicsPipeline>(
         scheduler, buffer_cache, texture_cache, vulkan_pipeline_cache, pipeline_binaries.get(),
         &shader_notify, device, descriptor_pool, guest_descriptor_queue, descriptor_buffer_ring,
@@ -3514,10 +6933,16 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
         fragment_library_workers.get(), statistics, render_pass_cache, key, std::move(stage_spirv),
         infos, std::move(emit_stages),
         std::move(mesh_emulation));
+    timed_ctor.reset();
     pipeline->SetMappedPointers(std::move(mapped_pointers));
     return pipeline;
 
 } catch (const Shader::Exception& exception) {
+    if (t_predict != nullptr) {
+        t_predict->failed = true;
+        t_predict->error = exception.what();
+        return nullptr;
+    }
     auto hash = key.Hash();
     size_t env_index{0};
     for (size_t index = 0; index < Maxwell::MaxShaderProgram; ++index) {

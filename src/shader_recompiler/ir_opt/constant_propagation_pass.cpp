@@ -998,6 +998,7 @@ void FoldDriverConstBuffer(Environment& env, IR::Block& block, IR::Inst& inst, u
         return;
     }
     IR::IREmitter ir{block, IR::Block::InstructionList::s_iterator_to(inst)};
+    CbufConsumerScope consumer{env, CbufConsumer::DriverFold};
     if (inst.GetOpcode() == IR::Opcode::GetCbufU32) {
         inst.ReplaceUsesWith(IR::Value{env.ReadCbufValue(bank_value, offset_value)});
     } else {

@@ -30,6 +30,16 @@ EDEN_NX2_FENCE_BATCH=1
 # Ocarina of Time with =0 (or =2): 30.9 fps against 38.9 unset, same spot and settings.
 #EDEN_NX2_FRAMES_AHEAD=1
 
+# AMD: keep float16 shader math on (off by default on every AMD driver, because DKCR renders wrongly
+# with it). RDNA3/RDNA4 run float16 at twice the float32 rate. Opt in to test a title that renders
+# correctly with it, such as Ocarina of Time on an RX 9070 XT; compare the same spot with and without.
+#EDEN_NX2_AMD_FLOAT16=1
+
+# Windows, Borderless fullscreen: rows the window reaches below the monitor (default 1). -1 leaves
+# the bottom row uncovered, so Windows keeps composing the game as a window (no overlay plane or
+# independent flip); use it to test fullscreen-only flicker. 0 fits the monitor exactly.
+#EDEN_NX2_BORDERLESS_PAD=-1
+
 # --- Workarounds / Debug ---
 # Terrain/indirect drawing fix for Donkey Kong Bananza: enabled by default. Set to 0 only to leave to GPU.
 #EDEN_NX2_RESETFIX=0

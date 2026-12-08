@@ -333,11 +333,8 @@ public:
         });
     }
 
-    /// The set and pipeline layouts from the cache, made on the first pipeline with these
-    /// bindings, set flags and push constant range.
-    const PipelineLayoutCache::Entry& GetLayouts(PipelineLayoutCache& cache,
-                                                 bool use_push_descriptor,
-                                                 bool use_descriptor_buffer = false) const {
+    /// What the layout cache keys a layout on: set flags, push constant range kind, bindings
+    std::vector<u32> LayoutKey(bool use_push_descriptor, bool use_descriptor_buffer) const {
         std::vector<u32> key{PipelineLayoutCache::MakeKey(
             use_push_descriptor, use_descriptor_buffer, is_compute, uses_mesh, mesh_emulation,
             std::span(bindings.data(), bindings.size()))};
@@ -347,7 +344,15 @@ public:
                 key.insert(key.end(), {entry.binding, entry.descriptorCount, entry.stageFlags});
             }
         }
-        return cache.Get(std::move(key), [&] {
+        return key;
+    }
+
+    /// The set and pipeline layouts from the cache, made on the first pipeline with these
+    /// bindings, set flags and push constant range.
+    const PipelineLayoutCache::Entry& GetLayouts(PipelineLayoutCache& cache,
+                                                 bool use_push_descriptor,
+                                                 bool use_descriptor_buffer = false) const {
+        return cache.Get(LayoutKey(use_push_descriptor, use_descriptor_buffer), [&] {
             PipelineLayoutCache::Entry entry;
             entry.set = CreateDescriptorSetLayout(use_push_descriptor, use_descriptor_buffer);
             entry.separate_set = CreateSeparateSetLayout();

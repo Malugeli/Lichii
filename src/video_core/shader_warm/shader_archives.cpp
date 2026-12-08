@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -89,6 +90,8 @@ struct Record {
     ProgramStage stage;
     Bytes code;
     Bytes control;
+    /// Program of the container the record belongs to (local to one parse), see ShaderRecord
+    u32 group{};
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -495,7 +498,7 @@ std::vector<Record> ParseBnsh(Bytes data) {
                     throw ArchiveError("BNSH graphics stage disagrees with native header");
                 }
             }
-            result.push_back({stage, code, control});
+            result.push_back({stage, code, control, variation});
         }
     }
     return result;
@@ -579,14 +582,15 @@ std::vector<Record> ParseCgsb(Bytes data) {
                                                          ProgramStage::Mesh};
             const auto code = Extent(data, code_offset, code_size);
             const auto control = Extent(data, control_offset, control_size);
-            result.push_back({stages[shader_stage - 5], code, control});
+            result.push_back({stages[shader_stage - 5], code, control, index});
         } else {
             const auto code = Extent(data, code_offset, code_size);
             const auto control = Extent(data, control_offset, control_size);
-            const auto item = GraphicsRecord(code, control);
+            auto item = GraphicsRecord(code, control);
             if (item.stage != GraphicsStages[shader_stage]) {
                 throw ArchiveError("CGSB stage disagrees with native header");
             }
+            item.group = index;
             result.push_back(item);
         }
     }
@@ -637,15 +641,16 @@ std::vector<Record> ParseShn(Bytes data, std::vector<u8>& metadata, std::vector<
             const auto payload = Extent(pool, code_offset, code_size);
             const auto control = Extent(meta, control_offset, control_size);
             if (index == 2) {
-                result.push_back({ProgramStage::Compute, payload, control});
+                result.push_back({ProgramStage::Compute, payload, control, variation});
             } else if (index < 2) {
-                const auto item = GraphicsRecord(payload, control);
+                auto item = GraphicsRecord(payload, control);
                 if (item.stage != (index == 0 ? ProgramStage::Vertex : ProgramStage::Fragment)) {
                     throw ArchiveError("SHDROUNC stage disagrees with native header");
                 }
+                item.group = variation;
                 result.push_back(item);
             } else {
-                result.push_back({ProgramStage::Other, payload, control});
+                result.push_back({ProgramStage::Other, payload, control, variation});
             }
         }
     }
@@ -742,6 +747,7 @@ std::vector<Record> ParseBahs(Bytes data) {
         const u64 code_size =
             info->stage == ProgramStage::Compute ? declared : instruction_allocation;
         const auto code = Extent(data, code_offset, code_size);
+        const u32 own_group = static_cast<u32>(index);
         if (info->stage == ProgramStage::Task || info->stage == ProgramStage::Mesh) {
             const u32 header_type = HeaderType(code);
             const bool header_ok = info->stage == ProgramStage::Task
@@ -750,20 +756,54 @@ std::vector<Record> ParseBahs(Bytes data) {
             if (code.size() <= 128 || (code.size() - 128) % 16 || !header_ok) {
                 throw ArchiveError("invalid BAHS task/mesh graphics envelope");
             }
-            records.push_back({info->stage, code, control});
+            records.push_back({info->stage, code, control, own_group});
         } else if (info->stage == ProgramStage::Compute) {
-            records.push_back({info->stage, code, control});
+            records.push_back({info->stage, code, control, own_group});
         } else {
-            const auto item = GraphicsRecord(code, control);
+            auto item = GraphicsRecord(code, control);
             if (item.stage != info->stage) {
                 throw ArchiveError("BAHS record disagrees with the graphics header stage");
             }
+            item.group = own_group;
             records.push_back(item);
         }
         cursor += length;
     }
     if (cursor != end) {
         throw ArchiveError("trailing bytes in BAHS record table");
+    }
+    // The program table after the record table links records into programs: u32 size, u32
+    // count, then {u32 entry size, u32 name length, u32 stage mask, u32 first record, name...};
+    // a program's records run up to the next program's first. Records no program names keep a
+    // group of their own (ids past the programs').
+    try {
+        const u64 programs = end;
+        if (programs + 8 <= pool) {
+            const u64 program_count = Le<u32>(data, programs + 4);
+            u64 entry = programs + 8;
+            std::vector<u64> firsts;
+            for (u64 p = 0; p < program_count && entry + 16 <= pool; ++p) {
+                const u64 entry_size = Le<u32>(data, entry);
+                firsts.push_back(Le<u32>(data, entry + 12));
+                if (entry_size < 16) {
+                    break;
+                }
+                entry += entry_size;
+            }
+            if (firsts.size() == program_count && std::ranges::is_sorted(firsts)) {
+                for (auto& record : records) {
+                    record.group += static_cast<u32>(program_count);
+                }
+                for (size_t p = 0; p < firsts.size(); ++p) {
+                    const u64 last = p + 1 < firsts.size() ? firsts[p + 1] : records.size();
+                    for (u64 r = firsts[p]; r < last && r < records.size(); ++r) {
+                        records[r].group = static_cast<u32>(p);
+                    }
+                }
+            }
+        }
+    } catch (const ArchiveError&) {
+        // Without a readable program table each record stays a program of its own.
     }
     return records;
 }
@@ -778,8 +818,13 @@ struct Walker {
 
     /// Passes every record to the caller's record callback.
     void Emit(const std::vector<Record>& records) const {
+        u32 groups = 0;
         for (const auto& record : records) {
-            on_record(ShaderRecord{record.stage, record.code, record.control});
+            groups = std::max(groups, record.group + 1);
+        }
+        const u64 base = NextRecordGroups(groups);
+        for (const auto& record : records) {
+            on_record(ShaderRecord{record.stage, record.code, record.control, base + record.group});
         }
     }
 
@@ -855,6 +900,11 @@ struct Walker {
 };
 
 } // Anonymous namespace
+
+u64 NextRecordGroups(u64 count) {
+    static std::atomic<u64> next{1};
+    return next.fetch_add(std::max<u64>(count, 1), std::memory_order_relaxed);
+}
 
 ZstdDictionaries::ZstdDictionaries() = default;
 
@@ -1045,7 +1095,7 @@ void FindBarePrograms(std::span<const u8> data,
         if (!stage) {
             continue;
         }
-        on_record({*stage, code, control});
+        on_record({*stage, code, control, NextRecordGroups(1)});
         it = data.begin() + static_cast<std::ptrdiff_t>(base + own + code_size);
     }
 }

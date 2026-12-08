@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <mutex>
+#include <set>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -715,6 +717,12 @@ Result BuildWarmFilesWith(Core::System& system, const fs::path& game_path, u64 t
     // Every program the readers find, from archives and asset packs alike
     const auto on_record = [&](const ShaderRecord& record) {
         if (record.stage != ProgramStage::Compute) {
+            if (options.on_graphics) {
+                options.on_graphics(record);
+            }
+            return;
+        }
+        if (options.graphics_only) {
             return;
         }
         if (!compute_identities.insert(PairHash{Hash128(record.code), Hash128(record.control)})
@@ -837,6 +845,115 @@ Result BuildWarmFilesWith(Core::System& system, const fs::path& game_path, u64 t
              frames.frames, frames.failed, frames.oversized,
              std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count());
     return result;
+}
+
+namespace {
+std::vector<InventoryProgram> predict_inventory;
+std::vector<std::vector<u32>> predict_groups;
+std::atomic<bool> predict_inventory_ready{};
+std::mutex inventory_source_mutex;
+std::function<void()> inventory_source;
+std::string inventory_game_identity;
+} // Anonymous namespace
+
+void BuildPredictInventory(Core::System& system, const fs::path& game_path, u64 title_id) {
+    std::vector<InventoryProgram> programs;
+    std::unordered_map<PairHash, u32, PairHasher> seen;
+    // Container program (ShaderRecord::group) -> inventory indices of its graphics stages
+    std::unordered_map<u64, std::vector<u32>> group_members;
+    BuildOptions options;
+    std::error_code ec;
+    options.output_dir = fs::temp_directory_path(ec) / fmt::format("lichii-predict-{:016x}", title_id);
+    options.graphics_only = true;
+    options.on_graphics = [&](const ShaderRecord& record) {
+        const auto [found, inserted] = seen.try_emplace(
+            PairHash{Hash128(record.code), Hash128(record.control)},
+            static_cast<u32>(programs.size()));
+        group_members[record.group].push_back(found->second);
+        if (!inserted) {
+            return;
+        }
+        InventoryProgram program;
+        program.stage = static_cast<u8>(record.stage);
+        const bool geometry = record.stage == ProgramStage::Geometry;
+        const u32 tessellation = record.stage == ProgramStage::TessControl  ? 1U
+                                 : record.stage == ProgramStage::TessEval ? 2U
+                                                                          : 0U;
+        GraphicsProgramHashes hashes;
+        try {
+            if (auto error = HashGraphicsProgram(record.code, geometry, tessellation, hashes)) {
+                program.error = std::move(*error);
+            } else {
+                program.hashed = true;
+                program.unique_hash = hashes.unique_hash;
+                program.native_key = hashes.native_key;
+                program.code.assign(record.code.begin(), record.code.end());
+                program.control.assign(record.control.begin(), record.control.end());
+            }
+        } catch (const std::exception& e) {
+            program.error = fmt::format("exception: {}", e.what());
+        }
+        programs.push_back(std::move(program));
+    };
+    const auto begin = std::chrono::steady_clock::now();
+    const Result result = BuildWarmFilesWith(system, game_path, title_id, options, {}, {});
+    std::error_code ignored;
+    fs::remove_all(options.output_dir, ignored);
+    LOG_INFO(Render_Vulkan,
+             "PREDICT inventory: {} distinct graphics programs from {} archives and {} packs ({}), "
+             "{:.1f} s",
+             programs.size(), result.archives, result.packs, result.ok ? "ok" : result.error,
+             std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count());
+    // Distinct groups of two or more programs (a vertex and a pixel program, or a pixel, task and
+    // mesh program): the game's own pairing.
+    std::set<std::vector<u32>> groups;
+    for (auto& [group, members] : group_members) {
+        std::ranges::sort(members);
+        members.erase(std::unique(members.begin(), members.end()), members.end());
+        if (members.size() >= 2) {
+            groups.insert(members);
+        }
+    }
+    LOG_INFO(Render_Vulkan, "PREDICT inventory: {} container programs, {} distinct groups of 2+ stages",
+             group_members.size(), groups.size());
+    predict_inventory = std::move(programs);
+    predict_groups.assign(groups.begin(), groups.end());
+    predict_inventory_ready.store(true, std::memory_order_release);
+}
+
+const std::vector<InventoryProgram>* PredictInventory() {
+    return predict_inventory_ready.load(std::memory_order_acquire) ? &predict_inventory : nullptr;
+}
+
+const std::vector<std::vector<u32>>* PredictGroups() {
+    return predict_inventory_ready.load(std::memory_order_acquire) ? &predict_groups : nullptr;
+}
+
+void SetInventorySource(std::string game_identity, std::function<void()> build) {
+    std::scoped_lock lock{inventory_source_mutex};
+    inventory_game_identity = std::move(game_identity);
+    inventory_source = std::move(build);
+}
+
+std::string InventoryGameIdentity() {
+    std::scoped_lock lock{inventory_source_mutex};
+    return inventory_game_identity;
+}
+
+bool EnsurePredictInventory() {
+    if (PredictInventory()) {
+        return true;
+    }
+    std::function<void()> build;
+    {
+        std::scoped_lock lock{inventory_source_mutex};
+        build = inventory_source;
+    }
+    if (!build) {
+        return false;
+    }
+    build();
+    return PredictInventory() != nullptr;
 }
 
 } // namespace VideoCommon::ShaderWarm

@@ -151,6 +151,8 @@ public:
         std::function<std::array<std::vector<u32>, NUM_STAGES>()> emit_stages = {},
         std::optional<MeshEmulationSetup> mesh_emulation = std::nullopt);
 
+    ~GraphicsPipeline();
+
     static std::chrono::nanoseconds TakeHoldTime() noexcept;
     /// Draws resolved from the texture memo and in full since the last call.
     static std::pair<u64, u64> TakeTextureMemoCounts() noexcept;
@@ -210,6 +212,11 @@ public:
 
     bool UsesExtendedDynamicState() const noexcept {
         return key.state.extended_dynamic_state != 0;
+    }
+
+    /// The pipeline layout (shared through the layout cache: one handle per content per device)
+    [[nodiscard]] VkPipelineLayout PipelineLayoutHandle() const noexcept {
+        return pipeline_layout;
     }
 
     /// Switch 2 task/mesh pipeline: drawn with vkCmdDrawMeshTasksEXT.
@@ -496,7 +503,13 @@ private:
 
     void RecordBinding(const PreparedBinding& binding, const DescriptorUpdateEntry* descriptor_data);
 
-    void MakePipeline(VkRenderPass render_pass, Common::ThreadWorker* fragment_workers);
+    /// whole_only (EDEN_NX2_FAST_LINK_REPLACE): builds the whole pipeline into replaced_pipeline,
+    /// through the pipeline binaries, instead of `pipeline`
+    void MakePipeline(VkRenderPass render_pass, Common::ThreadWorker* fragment_workers,
+                      bool whole_only = false);
+
+    /// EDEN_NX2_FAST_LINK_REPLACE: queues the whole build that replaces the fast-linked pipeline
+    void QueueReplacement();
 
     void Validate();
 
@@ -638,6 +651,30 @@ private:
     vk::Pipeline distribution_pipeline;
     DescriptorAllocator distribution_allocator;
     std::optional<PipelineBuild> build;
+
+    /// EDEN_NX2_FAST_LINK_REPLACE: a low-priority worker builds the whole pipeline (stored as
+    /// pipeline binaries) after the fast link; draws bind replaced_handle once it is set. The
+    /// fast-linked pipeline stays alive with this object, as recorded commands may still use it.
+    struct Replacement {
+        std::mutex mutex;
+        std::condition_variable done;
+        bool cancelled{};
+        bool running{};
+    };
+    std::shared_ptr<Replacement> replacement;
+    VkRenderPass replacement_render_pass{};
+    vk::Pipeline replaced_pipeline;
+    std::atomic<VkPipeline> replaced_handle{VK_NULL_HANDLE};
+    /// EDEN_NX2_FAST_LINK_REPLACE_POLICY frames=N: the replacement is queued once the pipeline
+    /// was bound in N different frames (replace_pending set by the fast link)
+    std::atomic<bool> replace_pending{};
+    u64 replace_last_frame{~0ULL};
+    u32 replace_frames{};
 };
+
+namespace FastLinkReplace {
+/// Counts presented frames (EDEN_NX2_FAST_LINK_REPLACE_POLICY frames=N)
+void OnFrame();
+} // namespace FastLinkReplace
 
 } // namespace Vulkan

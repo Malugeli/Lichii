@@ -20,6 +20,8 @@ class System;
 
 namespace VideoCommon::ShaderWarm {
 
+struct ShaderRecord;
+
 /// Where the shader precache file of a title lives: next to its pipeline cache
 /// (<shader dir>/<title id>/warm-compute.bin). It holds the compute programs found in the game
 /// files, in pipeline cache format with no recorded reads.
@@ -171,6 +173,11 @@ Result BuildWarmFiles(Core::System& system, const std::filesystem::path& game_pa
 struct BuildOptions {
     /// Folder for warm-compute.bin; empty: <shader dir>/<title id>.
     std::filesystem::path output_dir;
+    /// Called with every program found that is not a compute program (EDEN_NX2_PREDICT_SPIRV
+    /// inventory), on the calling thread.
+    std::function<void(const ShaderRecord&)> on_graphics;
+    /// Converts no compute program (the file is written without entries).
+    bool graphics_only{};
     /// Conversion threads, 0: every CPU thread.
     size_t threads{};
 };
@@ -180,5 +187,37 @@ Result BuildWarmFilesWith(Core::System& system, const std::filesystem::path& gam
                           u64 title_id, const BuildOptions& options,
                           const std::function<void(const Progress&)>& progress,
                           std::stop_token stop);
+
+/// A graphics program of the game files, for the EDEN_NX2_PREDICT_SPIRV diagnostic
+struct InventoryProgram {
+    u8 stage{};          ///< ProgramStage
+    bool hashed{};       ///< Lowered as the emulator would: the hashes are valid
+    u64 unique_hash{};   ///< Shader hash pipeline keys hold
+    u64 native_key{};    ///< Shader::Ampere::NativeProgramKey of its instructions
+    std::string error;   ///< Why it was not hashed
+    std::vector<u8> code;    ///< The record's code section (header included), when hashed
+    std::vector<u8> control; ///< The record's control section, when hashed
+};
+
+/// Lists every distinct graphics program of the game files (EDEN_NX2_PREDICT_SPIRV), for
+/// PredictInventory. Runs on the calling thread. Writes an empty precache file to a temporary
+/// folder, never the title's.
+void BuildPredictInventory(Core::System& system, const std::filesystem::path& game_path,
+                           u64 title_id);
+
+/// The list BuildPredictInventory made, null before it ran
+const std::vector<InventoryProgram>* PredictInventory();
+
+/// The game files' own program groups (a container's vertex and pixel program, or its pixel, task
+/// and mesh program), as sorted indices into PredictInventory; null before it ran
+const std::vector<std::vector<u32>>* PredictGroups();
+
+/// EDEN_NX2_GRAPHICS_PRECOMPILE: the frontend leaves the inventory build to the renderer, which
+/// runs it only when its precompile marker is stale. `game_identity` names the game files'
+/// version (path, size and time of the game file).
+void SetInventorySource(std::string game_identity, std::function<void()> build);
+std::string InventoryGameIdentity();
+/// Runs the registered build once; true when the inventory is there.
+bool EnsurePredictInventory();
 
 } // namespace VideoCommon::ShaderWarm

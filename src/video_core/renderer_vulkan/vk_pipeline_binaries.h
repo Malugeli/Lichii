@@ -34,6 +34,10 @@ public:
     [[nodiscard]] vk::Pipeline CreateGraphicsPipeline(const VkGraphicsPipelineCreateInfo& ci,
                                                       VkPipelineCache cache, u64 key);
 
+    /// EDEN_NX2_FAST_LINK_REPLACE: whether CreateGraphicsPipeline would build this pipeline from
+    /// stored binaries (stored for this key, and the driver's key of `ci` is still theirs)
+    [[nodiscard]] bool HasStoredGraphics(const VkGraphicsPipelineCreateInfo& ci, u64 key);
+
     /// As vk::Device::CreateComputePipeline, for the compute pipeline with this v2 key
     [[nodiscard]] vk::Pipeline CreateComputePipeline(const VkComputePipelineCreateInfo& ci,
                                                      VkPipelineCache cache, u64 key);

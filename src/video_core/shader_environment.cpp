@@ -1359,6 +1359,33 @@ void FileEnvironment::Deserialize(std::istream& file, std::streampos end) {
     is_proprietary_driver = texture_bound == 2 || Shader::Ampere::HasNativeAddressMap(code);
 }
 
+void FileEnvironment::InitGameFileProgram(std::vector<u64> lowered, Shader::Stage stage_,
+                                          const Shader::ProgramHeader& header,
+                                          u32 texture_bound_, u32 start_address_,
+                                          u32 viewport_transform_state_,
+                                          const std::array<u32, 3>& mesh_registers_,
+                                          const Shader::ProgramHeader& mesh_primitive_header_,
+                                          std::span<const u8> bank1, const GuessMissing* guess_) {
+    code = std::move(lowered);
+    stage = stage_;
+    sph = header;
+    texture_bound = texture_bound_;
+    start_address = start_address_;
+    viewport_transform_state = viewport_transform_state_;
+    read_lowest = 0;
+    read_highest = static_cast<u32>((code.size() - 1) * sizeof(u64));
+    initial_offset = sizeof(sph);
+    const u64 local_size{sph.LocalMemorySize()};
+    local_memory_size = static_cast<u32>(local_size) + sph.common3.shader_local_memory_crs_size;
+    if (stage == Shader::Stage::Task || stage == Shader::Stage::Mesh) {
+        mesh_registers = mesh_registers_;
+        mesh_primitive_header = mesh_primitive_header_;
+    }
+    predict_bank1.assign(bank1.begin(), bank1.end());
+    guess = guess_;
+    is_proprietary_driver = texture_bound == 2 || Shader::Ampere::HasNativeAddressMap(code);
+}
+
 size_t FileEnvironment::MemorySize() const {
     const auto map_bytes = [](const auto& map) {
         return (map.bucket_count() + 1) *
@@ -1396,6 +1423,18 @@ std::vector<u64> FileEnvironment::MappedStoragePointerKeys() const {
 /// pointer. Without a record, the guess when one is set, else throws.
 bool FileEnvironment::IsCbufStorageBufferPointer(u32 index, u32 offset) {
     const auto it = storage_pointer_types.find(MakeCbufKey(index, offset));
+    if (predict) {
+        const bool guessed = index == 0 ? guess->storage_pointer_bank0 : guess->storage_pointer_other;
+        if (it == storage_pointer_types.end()) {
+            ++predict->unrecorded;
+        } else if ((it->second != 0) != guessed) {
+            ++predict->storage_pointer;
+            if (predict->restore & PredictReads::RestoreStoragePointer) {
+                return it->second != 0;
+            }
+        }
+        return guessed;
+    }
     if (it == storage_pointer_types.end()) {
         if (guess) {
             return index == 0 ? guess->storage_pointer_bank0 : guess->storage_pointer_other;
@@ -1409,6 +1448,18 @@ bool FileEnvironment::IsCbufStorageBufferPointer(u32 index, u32 offset) {
 /// Same as IsCbufStorageBufferPointer for a pointer read through an indirect table.
 bool FileEnvironment::IsCbufIndirectStorageBufferPointer(u32 index, u32 offset, u32 indirect) {
     const auto it = storage_pointer_types.find(MakeIndirectCbufKey(index, offset, indirect));
+    if (predict) {
+        const bool guessed = index == 0 ? guess->storage_pointer_bank0 : guess->storage_pointer_other;
+        if (it == storage_pointer_types.end()) {
+            ++predict->unrecorded;
+        } else if ((it->second != 0) != guessed) {
+            ++predict->storage_pointer;
+            if (predict->restore & PredictReads::RestoreStoragePointer) {
+                return it->second != 0;
+            }
+        }
+        return guessed;
+    }
     if (it == storage_pointer_types.end()) {
         if (guess) {
             return index == 0 ? guess->storage_pointer_bank0 : guess->storage_pointer_other;
@@ -1430,12 +1481,45 @@ u64 FileEnvironment::ReadInstruction(u32 address) {
 /// one is set, else throws.
 u32 FileEnvironment::ReadCbufValue(u32 cbuf_index, u32 cbuf_offset) {
     const auto it{cbuf_values.find(MakeCbufKey(cbuf_index, cbuf_offset))};
+    if (predict) {
+        u32 guessed = cbuf_index == 0 ? guess->cbuf_bank0 : guess->cbuf_other;
+        if (cbuf_index == 1 && size_t{cbuf_offset} + sizeof(u32) <= predict_bank1.size()) {
+            std::memcpy(&guessed, predict_bank1.data() + cbuf_offset, sizeof(u32));
+        }
+        if (it == cbuf_values.end()) {
+            ++predict->unrecorded;
+        } else if (it->second != guessed) {
+            ++predict->cbuf_value;
+            predict->cbuf_reads.push_back({.consumer = cbuf_consumer,
+                                           .bank = cbuf_index,
+                                           .offset = cbuf_offset,
+                                           .recorded = it->second,
+                                           .guessed = guessed,
+                                           .differs = true});
+            if (predict->restore & (1U << static_cast<u32>(cbuf_consumer))) {
+                return it->second;
+            }
+        } else if (cbuf_consumer == Shader::CbufConsumer::BranchTable) {
+            predict->cbuf_reads.push_back({.consumer = cbuf_consumer,
+                                           .bank = cbuf_index,
+                                           .offset = cbuf_offset,
+                                           .recorded = it->second,
+                                           .guessed = guessed});
+        }
+        return guessed;
+    }
     if (it == cbuf_values.end()) {
         if (guess) {
+            if (cbuf_index == 1 && size_t{cbuf_offset} + sizeof(u32) <= predict_bank1.size()) {
+                u32 word;
+                std::memcpy(&word, predict_bank1.data() + cbuf_offset, sizeof(word));
+                return word;
+            }
             return cbuf_index == 0 ? guess->cbuf_bank0 : guess->cbuf_other;
         }
         lacks_recorded_value = true;
-        throw Shader::LogicError("Uncached read texture type");
+        throw Shader::LogicError("Uncached constant buffer value (bank {}, offset {:#x})",
+                                 cbuf_index, cbuf_offset);
     }
     return it->second;
 }
@@ -1443,6 +1527,17 @@ u32 FileEnvironment::ReadCbufValue(u32 cbuf_index, u32 cbuf_offset) {
 /// Recorded texture type of `handle`. Without a record, the guess when one is set, else throws.
 Shader::TextureType FileEnvironment::ReadTextureType(u32 handle) {
     const auto it{texture_types.find(handle)};
+    if (predict) {
+        if (it == texture_types.end()) {
+            ++predict->unrecorded;
+        } else if (it->second != guess->texture_type) {
+            ++predict->texture_type;
+            if (predict->restore & PredictReads::RestoreTextureType) {
+                return it->second;
+            }
+        }
+        return guess->texture_type;
+    }
     if (it == texture_types.end()) {
         if (guess) {
             return guess->texture_type;
@@ -1459,6 +1554,23 @@ Shader::TextureType FileEnvironment::ReadTextureType(u32 handle) {
 /// throws.
 Shader::TexturePixelFormat FileEnvironment::ReadTexturePixelFormat(u32 handle) {
     const auto it{texture_pixel_formats.find(handle)};
+    if (predict) {
+        if (it == texture_pixel_formats.end()) {
+            ++predict->unrecorded;
+        } else if (it->second != guess->pixel_format) {
+            const auto is_integer = [](Shader::TexturePixelFormat format) {
+                return VideoCore::Surface::IsPixelFormatInteger(
+                    static_cast<VideoCore::Surface::PixelFormat>(format));
+            };
+            ++(is_integer(it->second) != is_integer(guess->pixel_format)
+                   ? predict->pixel_format_class
+                   : predict->pixel_format);
+            if (predict->restore & PredictReads::RestorePixelFormat) {
+                return it->second;
+            }
+        }
+        return guess->pixel_format;
+    }
     if (it == texture_pixel_formats.end()) {
         if (guess) {
             return guess->pixel_format;
@@ -1477,6 +1589,11 @@ bool FileEnvironment::IsTexturePixelFormatInteger(u32 handle) {
 }
 
 u32 FileEnvironment::ReadViewportTransformState() {
+    if (predict) {
+        // A precache entry holds 1 (see the warm records' environment header).
+        predict->viewport_transform += viewport_transform_state != 1 ? 1 : 0;
+        return (predict->restore & PredictReads::RestoreViewport) ? viewport_transform_state : 1;
+    }
     return viewport_transform_state;
 }
 
@@ -1509,6 +1626,12 @@ std::optional<Shader::ReplaceConstant> FileEnvironment::GetReplaceConstBuffer(u3
                                                                               u32 offset) {
     const u64 key = (static_cast<u64>(bank) << 32) | static_cast<u64>(offset);
     auto it = cbuf_replacements.find(key);
+    if (predict) {
+        predict->cbuf_replacement += it != cbuf_replacements.end() ? 1 : 0;
+        if (!(predict->restore & PredictReads::RestoreReplacement)) {
+            return std::nullopt;
+        }
+    }
     if (it == cbuf_replacements.end()) {
         return std::nullopt;
     }

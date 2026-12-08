@@ -22,6 +22,17 @@ class Inst;
 
 namespace Shader {
 
+/// Which translation step reads a constant buffer word through Environment::ReadCbufValue
+/// (EDEN_NX2_PREDICT_SPIRV attribution). Set with CbufConsumerScope around the read.
+enum class CbufConsumer : u8 {
+    Other,         ///< Not tagged
+    DriverFold,    ///< ConstantPropagationPass folds a bank 1 load into an immediate
+    BranchTable,   ///< BRX: indirect branch targets
+    TextureHandle, ///< TexturePass: bound/bindless texture handle words
+    TextureMask,   ///< TexturePass: bank 1 mask value of a bindless handle's BitwiseAnd
+};
+inline constexpr size_t NumCbufConsumers = 5;
+
 struct CbufWordKey {
     u32 index;
     u32 offset;
@@ -176,6 +187,29 @@ public:
     ::Common::unordered_map<CbufWordKey, u32, CbufWordKeyHash> cbuf_word_cache;
     ::Common::unordered_map<HandleKey,  u32, HandleKeyHash> handle_cache;
     ::Common::unordered_map<const IR::Inst*, ConstBufferAddr> track_cache;
+    /// The step whose ReadCbufValue calls run now (EDEN_NX2_PREDICT_SPIRV attribution)
+    CbufConsumer cbuf_consumer{CbufConsumer::Other};
+    /// TexturePass reads every word again instead of from cbuf_word_cache and handle_cache, so
+    /// each read reaches ReadCbufValue with its own consumer (EDEN_NX2_PREDICT_SPIRV)
+    bool uncached_cbuf_reads{};
+};
+
+/// Tags the ReadCbufValue calls in its scope with `consumer`
+class CbufConsumerScope {
+public:
+    CbufConsumerScope(Environment& env_, CbufConsumer consumer)
+        : env{env_}, previous{env_.cbuf_consumer} {
+        env.cbuf_consumer = consumer;
+    }
+    ~CbufConsumerScope() {
+        env.cbuf_consumer = previous;
+    }
+    CbufConsumerScope(const CbufConsumerScope&) = delete;
+    CbufConsumerScope& operator=(const CbufConsumerScope&) = delete;
+
+private:
+    Environment& env;
+    CbufConsumer previous;
 };
 
 } // namespace Shader

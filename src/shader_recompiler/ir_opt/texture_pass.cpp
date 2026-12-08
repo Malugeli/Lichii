@@ -500,6 +500,9 @@ bool IsTextureInstruction(const IR::Inst& inst) {
 // Per-pass caches
 
 static inline u32 ReadCbufCached(Environment& env, u32 index, u32 offset) {
+    if (env.uncached_cbuf_reads) {
+        return env.ReadCbufValue(index, offset);
+    }
     const CbufWordKey k{index, offset};
     if (auto it = env.cbuf_word_cache.find(k); it != env.cbuf_word_cache.end())
         return it->second;
@@ -513,8 +516,10 @@ static inline u32 GetTextureHandleCached(Environment& env, const ConstBufferAddr
     // If has secondary, then it will be cbuf.secondary_{index|offset}, else its 0.
     // So we can just hand it out the raw variable without using sec_idx or sec_off
     // because comparing 0 against 0 will yield true.
+    CbufConsumerScope consumer{env, CbufConsumer::TextureHandle};
     const HandleKey hk{cbuf.index, cbuf.offset, cbuf.shift_left, cbuf.secondary_index, cbuf.secondary_offset, cbuf.secondary_shift_left, cbuf.count, cbuf.has_secondary};
-    if (auto it = env.handle_cache.find(hk); it != env.handle_cache.end())
+    if (auto it = env.handle_cache.find(hk);
+        !env.uncached_cbuf_reads && it != env.handle_cache.end())
         return it->second;
     const u32 sec_idx = cbuf.has_secondary ? cbuf.secondary_index  : cbuf.index;
     const u32 sec_off = cbuf.has_secondary ? cbuf.secondary_offset : cbuf.offset;
@@ -1320,6 +1325,7 @@ std::optional<u32> TryGetConstant(IR::Value& value, Environment& env) {
         return std::nullopt;
     }
     const auto offset_number = offset.U32();
+    CbufConsumerScope consumer{env, CbufConsumer::TextureMask};
     return ReadCbufCached(env, index_number, offset_number);
 }
 
@@ -1570,6 +1576,7 @@ TextureInst MakeInst(Environment& env, IR::Block* block, IR::Inst& inst, const H
 }
 
 u32 GetTextureHandle(Environment& env, const ConstBufferAddr& cbuf) {
+    CbufConsumerScope consumer{env, CbufConsumer::TextureHandle};
     const u32 secondary_index{cbuf.has_secondary ? cbuf.secondary_index : cbuf.index};
     const u32 secondary_offset{cbuf.has_secondary ? cbuf.secondary_offset : cbuf.offset};
     const u32 lhs_raw{env.ReadCbufValue(cbuf.index, cbuf.offset) << cbuf.shift_left};

@@ -241,6 +241,29 @@ vk::Pipeline PipelineBinaries::CreateComputePipeline(const VkComputePipelineCrea
     return Create(ci, cache, RecordKind::ComputeBinary, key);
 }
 
+bool PipelineBinaries::HasStoredGraphics(const VkGraphicsPipelineCreateInfo& ci, u64 key) {
+    if (!TakesBinaries(ci)) {
+        return false;
+    }
+    const VkPipelineCreateInfoKHR key_info{
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_INFO_KHR,
+        .pNext = const_cast<VkGraphicsPipelineCreateInfo*>(&ci),
+    };
+    VkPipelineBinaryKeyKHR pipeline_key{.sType = VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR};
+    std::optional<std::vector<u8>> driver_key;
+    if (device.GetDispatchLoader().vkGetPipelineKeyKHR(*device.GetLogical(), &key_info,
+                                                       &pipeline_key) != VK_SUCCESS ||
+        !(driver_key = KeyBytes(pipeline_key))) {
+        return false;
+    }
+    const auto payload = store.Find(RecordKind::Graphics, key);
+    if (!payload) {
+        return false;
+    }
+    const auto stored = ShaderCacheV2::DecodeBinaries(*payload);
+    return stored && stored->pipeline_key == *driver_key;
+}
+
 void PipelineBinaries::LogCounts(std::string_view when) const {
     const ShaderCacheV2::DriverBlobCounts counts = Counts();
     LOG_INFO(Render_Vulkan,

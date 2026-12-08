@@ -252,9 +252,70 @@ struct GuessMissing {
     bool storage_pointer_other{false}; ///< Banks 1-4 never did (95% identical SPIR-V offline)
 };
 
+/// EDEN_NX2_PREDICT_SPIRV: what a FileEnvironment that answers every read with its guesses
+/// (FileEnvironment::SetPredict) answered differently from its record, by kind of read.
+struct PredictReads {
+    u32 texture_type{};           ///< Recorded texture type differs from the guess
+    u32 pixel_format_class{};     ///< Recorded pixel format differs and is integer where the guess
+                                  ///< isn't, or the reverse
+    u32 pixel_format{};           ///< Recorded pixel format differs, same integer class
+    u32 cbuf_value{};             ///< Recorded constant buffer value differs
+    u32 storage_pointer{};        ///< Recorded storage pointer classification differs
+    u32 cbuf_replacement{};       ///< The record holds an HLE constant buffer replacement
+    u32 viewport_transform{};     ///< Recorded viewport transform state differs from 1
+    u32 unrecorded{};             ///< Reads the record doesn't hold either
+
+    /// A constant buffer read whose recorded value differs from the guess
+    struct CbufRead {
+        Shader::CbufConsumer consumer{};
+        u32 bank{};
+        u32 offset{};
+        u32 recorded{};
+        u32 guessed{};
+        bool differs{}; ///< Branch table reads are kept when they match the guess too
+    };
+    std::vector<CbufRead> cbuf_reads;
+
+    /// Reads answered with the record (when it holds one) instead of the guess: bit `consumer`
+    /// for constant buffer reads, and the Restore* bits
+    u32 restore{};
+    static constexpr u32 RestoreStoragePointer = 1U << 8;
+    static constexpr u32 RestoreTextureType = 1U << 9;
+    static constexpr u32 RestorePixelFormat = 1U << 10;
+    static constexpr u32 RestoreReplacement = 1U << 11;
+    static constexpr u32 RestoreViewport = 1U << 12;
+};
+
 class FileEnvironment final : public Shader::Environment {
 public:
     FileEnvironment() = default;
+
+    /// EDEN_NX2_PREDICT_SPIRV: every read gets the guess, as if the record held only the code
+    /// and header, and `reads` counts where the record holds another answer. Both must outlive
+    /// the environment.
+    void SetPredict(const GuessMissing* guess_, PredictReads* reads) noexcept {
+        guess = guess_;
+        predict = reads;
+        uncached_cbuf_reads = true;
+    }
+
+    /// EDEN_NX2_PREDICTABLE_SPIRV with SetPredict: constant buffer 1 reads get these words
+    /// instead of the guess. Bank 1 is the program's own constant section, the last 0x100 bytes
+    /// of its code in the game files (branch tables of BRX).
+    void SetPredictProgramConstants(std::span<const u8> bank1) {
+        predict_bank1.assign(bank1.begin(), bank1.end());
+    }
+
+    /// EDEN_NX2_GRAPHICS_PRECOMPILE: a graphics program from the game files, never run: its
+    /// lowered code (LowerGraphicsProgram), header and the values the renderer would give it.
+    /// Reads get `guess_`, bank 1 reads the program's own constants (the last 0x100 bytes of its
+    /// game-file code).
+    void InitGameFileProgram(std::vector<u64> lowered, Shader::Stage stage_,
+                             const Shader::ProgramHeader& header, u32 texture_bound_,
+                             u32 start_address_, u32 viewport_transform_state_,
+                             const std::array<u32, 3>& mesh_registers_,
+                             const Shader::ProgramHeader& mesh_primitive_header_,
+                             std::span<const u8> bank1, const GuessMissing* guess_);
 
     /// Missing reads get these answers instead of an error; the guess must outlive the
     /// environment.
@@ -317,7 +378,8 @@ public:
                                                                                u32 offset) override;
 
     [[nodiscard]] bool HasHLEMacroState() const override {
-        return cbuf_replacements.size() != 0;
+        return (predict == nullptr || (predict->restore & PredictReads::RestoreReplacement)) &&
+               cbuf_replacements.size() != 0;
     }
     bool HasNativeInstructions() const override;
 
@@ -357,6 +419,8 @@ private:
     u32 initial_offset{};
     u32 viewport_transform_state = 1;
     const GuessMissing* guess{};
+    PredictReads* predict{};
+    std::vector<u8> predict_bank1;
     /// The EnvironmentReadProperties of the host that made the record, when its build wrote them
     std::optional<u32> recorded_read_properties;
     /// Texture handles whose classifications the load dropped for the header byte-offset rule

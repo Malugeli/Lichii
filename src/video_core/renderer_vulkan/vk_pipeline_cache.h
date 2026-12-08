@@ -61,6 +61,7 @@ class ShaderNotify;
 
 namespace VideoCommon::ShaderCacheV2 {
 struct LogFile;
+struct LogRecord;
 struct ProgramRecord;
 } // namespace VideoCommon::ShaderCacheV2
 
@@ -365,6 +366,28 @@ private:
                                                               const GraphicsPipelineCacheKey& key,
                                                               PipelineStatistics* statistics,
                                                               bool& incomplete);
+
+    /// EDEN_NX2_PREDICT_SPIRV: translates every stage of every graphics record again with the
+    /// environment guessed instead of recorded, and logs whether the SPIR-V stays the same.
+    void PredictGraphicsSpirv(std::span<const VideoCommon::ShaderCacheV2::LogRecord* const> plan,
+                              const VideoCommon::ShaderCacheV2::LogFile& log);
+
+    /// EDEN_NX2_GRAPHICS_PRECOMPILE: translates every graphics program group of the game files
+    /// (canonical fixed state, recorded mesh states) and has the driver compile each new stage,
+    /// unless the title's marker says this build, driver and game already did.
+    void GraphicsPrecompile(u64 title_id,
+                            std::span<const VideoCommon::ShaderCacheV2::LogRecord* const> plan,
+                            std::stop_token stop);
+
+    /// EDEN_NX2_PRECOMPILE_MEASURE: builds the recorded graphics pipelines one at a time without
+    /// any emulator cache and logs each build's time and whether the precompile made its stages.
+    void MeasureRecordedBuilds(std::span<const VideoCommon::ShaderCacheV2::LogRecord* const> plan,
+                               std::stop_token stop);
+
+    /// EDEN_NX2_PRECOMPILE_APP_CACHE_OUT / EDEN_NX2_PRECOMPILE_MEASURE_CACHE_IN/_OUT: a
+    /// VkPipelineCache made from the driver data in `path` (empty when null), and its data saved.
+    vk::PipelineCache MeasurementPipelineCache(const char* path);
+    void SaveMeasurementPipelineCache(const vk::PipelineCache& cache, const char* path);
 
     /// Cancels the v2 prebuild and waits for its running stages
     void StopBackgroundJobs();
