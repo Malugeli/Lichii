@@ -77,8 +77,8 @@ struct ComputeControl {
 std::optional<ComputeControl> ReadComputeControl(std::span<const u8> control);
 
 /// One compute entry (env count, env, code, compute trailer, key); `key` gets the 24-byte key.
-/// `bank1` (EDEN_NX2_COMPUTE_PRECOMPILE): the program's own constants (the last 0x100 bytes of
-/// its game-file code), recorded as constant buffer 1 values.
+/// `bank1` (EDEN_NX2_COMPUTE_PRECOMPILE): the guess for the program's own constants (the last
+/// 0x100 bytes of its game-file code), recorded as constant buffer 1 values.
 std::vector<u8> ComputeEntry(const LoweredCode& lowered, const ComputeControl& control,
                              ComputeKey& key, std::span<const u8> bank1 = {});
 

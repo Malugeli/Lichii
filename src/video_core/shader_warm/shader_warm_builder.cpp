@@ -16,6 +16,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -182,22 +183,37 @@ struct Job {
     ComputeControl control{};
     /// EDEN_NX2_COMPUTE_SPIRV_LOG: the program's control section, for its .ctl log
     std::vector<u8> raw_control;
-    /// EDEN_NX2_COMPUTE_PRECOMPILE: the program's own constants (constant buffer 1), the last
-    /// 0x100 bytes of its code
+    /// EDEN_NX2_COMPUTE_PRECOMPILE: guessed as the program's own constants (constant buffer 1),
+    /// the last 0x100 bytes of its code. Not right for every compute program: the BRX family of
+    /// 541ba22d44898196 reads its table (0x2320, 0x2340, 0x2360 at runtime) from elsewhere.
     std::vector<u8> bank1;
 };
 
 /// EDEN_NX2_COMPUTE_SPIRV_LOG=<file>: <file>.ctl gets one line per converted compute program with
 /// its shader hash and the words of its control section from byte 80.
-void LogComputeControl(u64 shader_hash, std::span<const u8> control) {
-    static std::FILE* const file = [] {
-        const char* const path = std::getenv("EDEN_NX2_COMPUTE_SPIRV_LOG");
-        return path != nullptr && *path != '\0'
-                   ? std::fopen(fmt::format("{}.ctl", path).c_str(), "a")
+/// EDEN_NX2_COMPUTE_CODE_DUMP=<hash>,...: those programs' game-file code and control section go
+/// to <file>.<hash>.code and <file>.<hash>.control.
+void LogComputeControl(u64 shader_hash, std::span<const u8> control, std::span<const u8> code) {
+    const char* const log_path = std::getenv("EDEN_NX2_COMPUTE_SPIRV_LOG");
+    static std::FILE* const file = [log_path] {
+        return log_path != nullptr && *log_path != '\0'
+                   ? std::fopen(fmt::format("{}.ctl", log_path).c_str(), "a")
                    : nullptr;
     }();
     if (file == nullptr) {
         return;
+    }
+    if (const char* const dump = std::getenv("EDEN_NX2_COMPUTE_CODE_DUMP");
+        dump != nullptr && std::string_view{dump}.find(fmt::format("{:016x}", shader_hash)) !=
+                               std::string_view::npos) {
+        const auto write = [&](const char* suffix, std::span<const u8> bytes) {
+            std::ofstream out(fmt::format("{}.{:016x}.{}", log_path, shader_hash, suffix),
+                              std::ios::binary);
+            out.write(reinterpret_cast<const char*>(bytes.data()),
+                      static_cast<std::streamsize>(bytes.size()));
+        };
+        write("code", code);
+        write("control", control);
     }
     std::string line = fmt::format("ctl shader={:016x} words80=", shader_hash);
     for (size_t offset = 80; offset + 4 <= control.size() && offset < 160; offset += 4) {
@@ -211,7 +227,7 @@ void LogComputeControl(u64 shader_hash, std::span<const u8> control) {
     std::fflush(file);
 }
 
-/// The program's own constants at the end of its code (constant buffer 1: BRX branch tables)
+/// Where the program's own constants are guessed to be: the end of its code (see Job::bank1)
 constexpr size_t ProgramConstantsSize = 0x100;
 
 struct JobResult {
@@ -317,7 +333,7 @@ private:
             if (!job.raw_control.empty()) {
                 u64 shader_hash;
                 std::memcpy(&shader_hash, result.compute_key.data(), sizeof(shader_hash));
-                LogComputeControl(shader_hash, job.raw_control);
+                LogComputeControl(shader_hash, job.raw_control, job.program);
             }
         } catch (const std::exception& e) {
             LOG_DEBUG(Render_Vulkan, "Shader precache: conversion failed: {}", e.what());
