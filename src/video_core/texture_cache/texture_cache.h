@@ -2436,9 +2436,10 @@ template <class P>
 bool TextureCache<P>::ResolveMemoizedTextures(SampledTextureMemo& memo,
                                               std::span<const GPUVAddr> handle_addresses,
                                               std::span<ImageViewInOut> views,
-                                              std::span<SamplerId> samplers) {
+                                              std::span<SamplerId> samplers,
+                                              bool holds_checked) {
     if (views.size() != handle_addresses.size() || samplers.size() != handle_addresses.size() ||
-        !TextureMemoStillHolds(memo, handle_addresses)) {
+        (!holds_checked && !TextureMemoStillHolds(memo, handle_addresses))) {
         return false;
     }
     has_deleted_images = false;

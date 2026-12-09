@@ -456,6 +456,8 @@ void GpuSplit::Stop() {
         posts = {};
         if (render_unlend && fast_draw_restore) {
             Nx2FastDraw::g_enabled.store(true, std::memory_order_relaxed);
+            // Breaks while fast draws were off bumped nothing: what was kept before is stale.
+            Nx2FastDraw::g_serial.fetch_add(1, std::memory_order_relaxed);
         }
         Nx2FastDraw::g_uniform_delta.store(false, std::memory_order_relaxed);
         render_unlend = false;

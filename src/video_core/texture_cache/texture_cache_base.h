@@ -379,10 +379,13 @@ public:
     /// Fills views and samplers of a draw from the pipeline's memo when nothing they were
     /// resolved from has changed since (true), prepares the images as FillImageViews does.
     /// handle_addresses are where the draw reads its texture handles from, in binding order.
+    /// holds_checked: the caller found TextureMemoStillHolds true for these addresses with no
+    /// texture cache call in between.
     [[nodiscard]] bool ResolveMemoizedTextures(SampledTextureMemo& memo,
                                                std::span<const GPUVAddr> handle_addresses,
                                                std::span<ImageViewInOut> views,
-                                               std::span<SamplerId> samplers);
+                                               std::span<SamplerId> samplers,
+                                               bool holds_checked = false);
 
     /// Keeps what FillImageViews and GetSamplerId resolved the draw's textures from.
     void MemoizeTextures(SampledTextureMemo& memo, std::span<const TextureHandleRead> reads,

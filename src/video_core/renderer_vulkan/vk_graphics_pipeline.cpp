@@ -652,6 +652,20 @@ bool TextureMemoVerify() {
     return verify;
 }
 
+// EDEN_NX2_TEXTURE_MEMO_WAYS=<n>, 1 to 8, read once: each pipeline keeps the texture memos of
+// its last n texture sets (a pipeline drawing several materials in turn found its one memo
+// replaced by the material before). Every way is checked as the one memo is.
+size_t TextureMemoWays() {
+    static const size_t ways = [] {
+        const char* const value = std::getenv("EDEN_NX2_TEXTURE_MEMO_WAYS");
+        if (value == nullptr) {
+            return size_t{1};
+        }
+        return static_cast<size_t>(std::clamp(std::strtol(value, nullptr, 10), 1L, 8L));
+    }();
+    return ways;
+}
+
 // EDEN_NX2_DELTA_DESCRIPTORS_VERIFY=1: delta draws resolve their image descriptors as before and
 // compare them with the kept ones.
 const bool delta_descriptors_verify = [] {
@@ -692,6 +706,7 @@ void ReportDeltaDescriptors() {
 std::atomic<u64> g_memo_hits{};
 std::atomic<u64> g_memo_misses{};
 std::atomic<u64> g_memo_mismatches{};
+std::atomic<u64> g_memo_way_hits{}; ///< Hits on a memo other than the most recent one
 
 // Counters the drawing thread writes: a plain load and store, not a locked add.
 void Count(std::atomic<u64>& counter) {
@@ -712,11 +727,13 @@ void ReportTextureMemo() {
     next_report = now + std::chrono::seconds{10};
     const u64 hits = g_memo_hits.exchange(0, std::memory_order_relaxed);
     const u64 misses = g_memo_misses.exchange(0, std::memory_order_relaxed);
+    const u64 way_hits = g_memo_way_hits.exchange(0, std::memory_order_relaxed);
     if (!first && (hits != 0 || misses != 0)) {
         LOG_INFO(Render_Vulkan,
-                 "Texture memo: {} draws resolved from the memo, {} in full in 10 s; {} verify "
-                 "mismatches in total",
-                 hits, misses, g_memo_mismatches.load(std::memory_order_relaxed));
+                 "Texture memo: {} draws resolved from the memo ({} from an older way of {}), {} "
+                 "in full in 10 s; {} verify mismatches in total",
+                 hits, way_hits, TextureMemoWays(), misses,
+                 g_memo_mismatches.load(std::memory_order_relaxed));
     }
 }
 } // Anonymous namespace
@@ -1800,9 +1817,27 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
             // The full resolve prepares the images: the memo only lists those it would prepare.
             texture_cache.LogPrepares(&memo_prepared, true);
         }
-        memo_hit = texture_cache.ResolveMemoizedTextures(
-            texture_memo, std::span(handle_addresses.data(), handle_addresses.size()),
-            std::span(views.data(), views.size()), std::span(samplers.data(), samplers.size()));
+        const std::span<const GPUVAddr> memo_addresses(handle_addresses.data(),
+                                                       handle_addresses.size());
+        // EDEN_NX2_TEXTURE_MEMO_WAYS: the way that holds becomes texture_memo (the pipeline's
+        // miss count stays there).
+        bool holds_checked{};
+        if (TextureMemoWays() > 1) {
+            holds_checked = texture_cache.TextureMemoStillHolds(texture_memo, memo_addresses);
+            for (size_t way = 0; !holds_checked && way < texture_memo_ways.size(); ++way) {
+                VideoCommon::SampledTextureMemo& memo = texture_memo_ways[way];
+                if (memo.valid && texture_cache.TextureMemoStillHolds(memo, memo_addresses)) {
+                    std::swap(memo, texture_memo);
+                    std::swap(memo.misses, texture_memo.misses);
+                    holds_checked = true;
+                    Count(g_memo_way_hits);
+                }
+            }
+        }
+        memo_hit = (TextureMemoWays() == 1 || holds_checked) &&
+                   texture_cache.ResolveMemoizedTextures(
+                       texture_memo, memo_addresses, std::span(views.data(), views.size()),
+                       std::span(samplers.data(), samplers.size()), holds_checked);
         if (verify_memo) {
             texture_cache.LogPrepares(nullptr, false);
         }
@@ -2235,6 +2270,14 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
             Count(g_memo_misses);
             // A pipeline whose draws keep changing textures stops paying for a memo nobody uses.
             if (++texture_memo.misses <= 8 || (texture_memo.misses & 15) == 0) {
+                if (TextureMemoWays() > 1 && texture_memo.valid) {
+                    // The oldest way takes the new memo, the others move down one.
+                    texture_memo_ways.resize(TextureMemoWays() - 1);
+                    std::rotate(texture_memo_ways.rbegin(), texture_memo_ways.rbegin() + 1,
+                                texture_memo_ways.rend());
+                    std::swap(texture_memo_ways.front(), texture_memo);
+                    std::swap(texture_memo_ways.front().misses, texture_memo.misses);
+                }
                 texture_cache.MemoizeTextures(texture_memo,
                                               std::span(handle_reads.data(), handle_reads.size()),
                                               std::span(views.data(), views.size()),

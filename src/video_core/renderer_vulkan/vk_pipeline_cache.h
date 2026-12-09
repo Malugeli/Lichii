@@ -275,6 +275,11 @@ public:
 
 private:
     [[nodiscard]] GraphicsPipeline* CurrentGraphicsPipelineSlowPath();
+    /// CurrentGraphicsPipeline without the EDEN_NX2_PIPELINE_KEEP memo.
+    [[nodiscard]] GraphicsPipeline* LookUpGraphicsPipeline(bool key_unchanged);
+    /// EDEN_NX2_PIPELINE_KEEP: the lookup through the memo below.
+    [[nodiscard]] GraphicsPipeline* KeptGraphicsPipeline();
+    void ReportPipelineKeep();
 
     [[nodiscard]] bool SkipPendingMeshDraw() const;
 
@@ -465,6 +470,28 @@ private:
     bool vertex_input_lent{};
     u64 graphics_lookups{};
     bool last_lookup_kept{};
+    /// EDEN_NX2_PIPELINE_KEEP: what the last full lookup saw. The next lookup keeps its pipeline
+    /// without refreshing the key while nothing that can change the key changed: no fast draw
+    /// break (every changed 3D register outside the draw parameters bumps the serial, see
+    /// nx2_fast_draw.h), the same memory map, engine, topology and engine hint, the same stage
+    /// programs, and the parts of the key the serial leaves out (dynamic vertex attribute types,
+    /// attachment 0's dual source blend, the dirty-flag gated vertex input and swizzles) equal.
+    struct PipelineKeepMemo {
+        GraphicsPipeline* pipeline{}; ///< null: no memo
+        u64 serial{};
+        u64 map_serial{};
+        const void* memory{};
+        const void* engine{};
+        u32 topology{};
+        u32 engine_state{};
+    } keep_memo;
+    struct PipelineKeepStats {
+        u64 kept{};
+        u64 looked_up{};
+        u64 verified{};
+        u64 mismatches{};
+        std::chrono::steady_clock::time_point next_report{};
+    } keep_stats;
 
     /// Destroys graphics pipelines unused for a while, once the GPU is done with them.
     void EvictUnusedPipelines();

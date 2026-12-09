@@ -613,6 +613,9 @@ private:
     /// resolve them from texture_memo.
     bool texture_memo_eligible{};
     VideoCommon::SampledTextureMemo texture_memo;
+    /// EDEN_NX2_TEXTURE_MEMO_WAYS=<n>: the n - 1 memos used before texture_memo, most recent
+    /// first. A hit moves to texture_memo; a new memo moves texture_memo here and drops the last.
+    std::vector<VideoCommon::SampledTextureMemo> texture_memo_ways;
     bool writes_images{};
 
     DeltaBlocker delta_blocker{};

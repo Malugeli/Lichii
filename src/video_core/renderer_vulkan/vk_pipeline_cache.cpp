@@ -1145,7 +1145,142 @@ void PipelineCache::SaveUsedPipelines() {
                               VideoCommon::ShaderCacheV2::EncodeUsed(record));
 }
 
+namespace {
+// EDEN_NX2_PIPELINE_KEEP=1 (PipelineKeepMemo); EDEN_NX2_PIPELINE_KEEP_VERIFY=1 also refreshes
+// the key of every lookup the memo would keep, compares it with the kept pipeline's and uses the
+// refreshed one. Read once.
+bool EnvOn(const char* name) {
+    const char* const value = std::getenv(name);
+    return value != nullptr && value[0] == '1';
+}
+bool PipelineKeepVerify() {
+    static const bool verify = EnvOn("EDEN_NX2_PIPELINE_KEEP_VERIFY");
+    return verify;
+}
+bool PipelineKeepEnabled() {
+    static const bool enabled = EnvOn("EDEN_NX2_PIPELINE_KEEP") || PipelineKeepVerify();
+    return enabled;
+}
+} // Anonymous namespace
+
 GraphicsPipeline* PipelineCache::CurrentGraphicsPipeline(bool key_unchanged) {
+    // Fast draws off (unlent draws) leave the serial unbumped: no memo then.
+    if (!PipelineKeepEnabled() || key_unchanged || !VideoCommon::Nx2FastDraw::Enabled())
+        [[likely]] {
+        keep_memo.pipeline = nullptr;
+        return LookUpGraphicsPipeline(key_unchanged);
+    }
+    return KeptGraphicsPipeline();
+}
+
+GraphicsPipeline* PipelineCache::KeptGraphicsPipeline() {
+    VideoCommon::GpuSplit::BackOwned("PipelineCache::KeptGraphicsPipeline");
+    // Read before the registers: a break after this read bumps the serial again.
+    const u64 serial = VideoCommon::Nx2FastDraw::Serial();
+    const u64 map_serial = gpu_memory->MapSerial();
+    const auto& regs = maxwell3d->regs;
+    const u32 topology = static_cast<u32>(maxwell3d->draw_manager.draw_state.topology);
+    const u32 engine_state = static_cast<u32>(maxwell3d->engine_state);
+    GraphicsPipeline* const kept = keep_memo.pipeline;
+    bool holds = kept != nullptr && kept == current_pipeline && keep_memo.serial == serial &&
+                 keep_memo.map_serial == map_serial && keep_memo.memory == gpu_memory &&
+                 keep_memo.engine == maxwell3d && keep_memo.topology == topology &&
+                 keep_memo.engine_state == engine_state && !vertex_input_lent;
+    if (holds) {
+        // As LookUpGraphicsPipeline: the stage programs first (a second RefreshStages there
+        // finds nothing dirty and keeps the hashes this one wrote).
+        const std::array<u64, 6> hashes = graphics_key.unique_hashes;
+        if (!RefreshStages(graphics_key.unique_hashes)) {
+            keep_memo.pipeline = nullptr;
+            current_pipeline = nullptr;
+            return nullptr;
+        }
+        auto& dirty = maxwell3d->dirty.flags;
+        const bool mesh_draw =
+            maxwell3d->GetNativeMacroEngine().native_turing && regs.IsMeshEnabled();
+        // FixedPipelineState::Refresh reads these registers whether or not the serial moved:
+        // attachment 0's dual source factor always, the vertex attribute types (dynamic vertex
+        // input, attribute formats are draw parameters) and the swizzles while flagged.
+        holds = !mesh_draw && hashes == graphics_key.unique_hashes &&
+                !dirty[Dirty::ViewportSwizzles] &&
+                FixedPipelineState::Attachment0DualSourceBlend(regs) ==
+                    (graphics_key.state.attachment0_dual_source_blend != 0);
+        if (holds && dirty[Dirty::VertexInput]) {
+            holds = dynamic_features.has_dynamic_vertex_input &&
+                    FixedPipelineState::DynamicAttributeTypes(regs) ==
+                        graphics_key.state.attribute_types;
+        }
+        if (holds) {
+            ++keep_stats.kept;
+            if (!PipelineKeepVerify()) {
+                if (VideoCommon::GpuSplit::TracksGraphicsLookups()) {
+                    ++graphics_lookups;
+                    last_lookup_kept = true;
+                }
+                // Refresh's side effect without the dynamic blend state.
+                if (!dynamic_features.has_extended_dynamic_state_3_blend) {
+                    dirty[Dirty::Blending] = false;
+                }
+                ReportPipelineKeep();
+                current_pipeline->MarkUsed(frame_count);
+                GraphicsPipeline* const result =
+                    current_pipeline->IsBuilt() ? current_pipeline : BuiltPipeline(current_pipeline);
+                if (result == nullptr) {
+                    keep_memo.pipeline = nullptr;
+                }
+                return result;
+            }
+        }
+    }
+    GraphicsPipeline* const result = LookUpGraphicsPipeline(false);
+    if (holds) {
+        // EDEN_NX2_PIPELINE_KEEP_VERIFY: the refreshed key must be the kept pipeline's.
+        ++keep_stats.verified;
+        if (kept->Key() != graphics_key && keep_stats.mismatches++ < 16) {
+            LOG_ERROR(Render_Vulkan,
+                      "Pipeline keep verify: kept pipeline {:016x} (vs {:016x} fs {:016x}), the "
+                      "refreshed key is {:016x} (vs {:016x} fs {:016x})",
+                      kept->Key().Hash(), kept->Key().unique_hashes[1],
+                      kept->Key().unique_hashes[5], graphics_key.Hash(),
+                      graphics_key.unique_hashes[1], graphics_key.unique_hashes[5]);
+        }
+    } else {
+        ++keep_stats.looked_up;
+    }
+    keep_memo = {
+        .pipeline = result != nullptr && result == current_pipeline ? result : nullptr,
+        .serial = serial,
+        .map_serial = map_serial,
+        .memory = gpu_memory,
+        .engine = maxwell3d,
+        .topology = topology,
+        .engine_state = engine_state,
+    };
+    ReportPipelineKeep();
+    return result;
+}
+
+void PipelineCache::ReportPipelineKeep() {
+    if (((keep_stats.kept + keep_stats.looked_up) & 1023) != 0 ||
+        (!VideoCommon::Nx2Profile::Enabled() && !PipelineKeepVerify())) {
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now < keep_stats.next_report) {
+        return;
+    }
+    if (keep_stats.next_report != std::chrono::steady_clock::time_point{}) {
+        LOG_INFO(Render_Vulkan,
+                 "Pipeline keep in 10 s: {} lookups kept, {} refreshed; {} verified, {} verify "
+                 "mismatches (must be 0)",
+                 keep_stats.kept, keep_stats.looked_up, keep_stats.verified,
+                 keep_stats.mismatches);
+    }
+    const u64 mismatches = keep_stats.mismatches;
+    keep_stats = {.mismatches = mismatches, .next_report = now + std::chrono::seconds{10}};
+}
+
+GraphicsPipeline* PipelineCache::LookUpGraphicsPipeline(bool key_unchanged) {
     VideoCommon::GpuSplit::BackOwned("PipelineCache::CurrentGraphicsPipeline");
 
     if (VideoCommon::GpuSplit::TracksGraphicsLookups()) {
