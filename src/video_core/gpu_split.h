@@ -766,6 +766,23 @@ public:
             wake.notify_one();
         }
     }
+    /// Whether the back has work it has yet to run, or guest memory writes waiting on host GPU
+    /// fences (any thread; EDEN_NX2_GUEST_TIME_LOCK=2).
+    [[nodiscard]] bool Pending() {
+        if (published.load(std::memory_order_acquire) > consumed.load(std::memory_order_acquire) ||
+            !BackQuiet()) {
+            return true;
+        }
+        std::scoped_lock lock{fenced_mutex};
+        return !fenced_entries.empty();
+    }
+    /// Changes whenever the front publishes, the back consumes or a fenced write lands (any
+    /// thread; EDEN_NX2_GUEST_TIME_LOCK=2).
+    [[nodiscard]] u64 Progress() const {
+        return published.load(std::memory_order_acquire) +
+               consumed.load(std::memory_order_acquire) +
+               fenced_landed.load(std::memory_order_acquire);
+    }
     /// Front: ends the back's idle spin so it runs its idle hook and marks back_quiet at once,
     /// while also signaling GPURender's flush hook when active.
     void RequestBackQuiet() {

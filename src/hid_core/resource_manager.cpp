@@ -3,6 +3,8 @@
 
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "common/cpu_features.h"
+#include "common/guest_present_hook.h"
 #include "common/logging.h"
 #include "core/core.h"
 #include "core/core_timing.h"
@@ -87,6 +89,7 @@ ResourceManager::ResourceManager(Core::System& system_,
 }
 
 ResourceManager::~ResourceManager() {
+    Common::TasHarness::SetInputFlush(nullptr, nullptr);
     system.CoreTiming().UnscheduleEvent(npad_update_event);
     system.CoreTiming().UnscheduleEvent(default_update_event);
     system.CoreTiming().UnscheduleEvent(mouse_keyboard_update_event);
@@ -263,6 +266,10 @@ void ResourceManager::InitializeHidCommonSampler() {
     capture_button->SetAppletResource(applet_resource, &shared_mutex);
 
     system.CoreTiming().ScheduleLoopingEvent(npad_update_ns, npad_update_ns, npad_update_event);
+    if (Common::GuestTimeFreeze::Virtual()) {
+        Common::TasHarness::SetInputFlush(
+            [](void* context) { static_cast<ResourceManager*>(context)->UpdateNpad({}); }, this);
+    }
     system.CoreTiming().ScheduleLoopingEvent(default_update_ns, default_update_ns,
                                              default_update_event);
     system.CoreTiming().ScheduleLoopingEvent(mouse_keyboard_update_ns, mouse_keyboard_update_ns,

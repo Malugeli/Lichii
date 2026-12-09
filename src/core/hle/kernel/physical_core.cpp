@@ -7,6 +7,8 @@
 #include <chrono>
 #include <cstdlib>
 #include <thread>
+#include <utility>
+#include "common/cpu_features.h"
 #include "common/logging.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
@@ -274,6 +276,14 @@ void PhysicalCore::Idle(KernelCore& kernel) {
     // of yields, and only as long as recent idle periods suggest it pays (Common::NextPollWindow):
     // a core that keeps idling past the limit polls less, and blocks sooner.
     const std::chrono::nanoseconds limit = std::chrono::microseconds{spin_us};
+    const bool virtual_time = Common::GuestTimeFreeze::Virtual();
+    if (virtual_time) {
+        std::scoped_lock lk{m_guard};
+        if (!m_is_interrupted) {
+            m_virtual_idle = true;
+            Common::GuestTimeFreeze::IdleEnter();
+        }
+    }
     const auto start = std::chrono::steady_clock::now();
     bool polled = false;
     std::chrono::steady_clock::rep interrupt_time{};
@@ -290,6 +300,12 @@ void PhysicalCore::Idle(KernelCore& kernel) {
         m_is_sleeping_on_cv = false;
         // Under m_guard, as Interrupt writes it: no later interrupt can replace it yet.
         interrupt_time = m_interrupt_time.load(std::memory_order_relaxed);
+    }
+    if (virtual_time) {
+        std::scoped_lock lk{m_guard};
+        if (std::exchange(m_virtual_idle, false)) {
+            Common::GuestTimeFreeze::IdleExit();
+        }
     }
     const auto end = std::chrono::steady_clock::now();
     const auto poll = m_idle_poll;
@@ -365,6 +381,11 @@ void PhysicalCore::Interrupt() {
         // Add interrupt flag.
         m_is_interrupted = true;
         notify_cv = m_is_sleeping_on_cv;
+        // The woken core runs from now on, before its thread gets to it.
+        if (m_virtual_idle) {
+            m_virtual_idle = false;
+            Common::GuestTimeFreeze::IdleExit();
+        }
 
         // If a thread is running, interrupt the CPU while holding m_guard.
         if (arm_interface != nullptr) {

@@ -81,6 +81,14 @@ const std::atomic<u32>* CoreTiming::InlineCntpctMode() const {
 
 namespace {
 
+// EDEN_NX2_GUEST_TIME_LOCK=2: an event scheduled before the next one the timing thread waits for
+// stops guest clock reads there. Called under basic_lock.
+void LowerVirtualLimit(s64 time_ns) {
+    if (Common::GuestTimeFreeze::Virtual()) {
+        Common::GuestTimeFreeze::LowerVirtualLimit(time_ns);
+    }
+}
+
 // One second of the timer thread's waits, for EDEN_NX2_HOSTTIMING_STATS.
 struct HostWaitWindow {
     s64 start{};
@@ -172,6 +180,14 @@ void CoreTiming::Initialize(std::function<void()>&& on_thread_init_) {
     if (const char* stats = std::getenv("EDEN_NX2_HOSTTIMING_STATS")) {
         host_wait_stats = std::strtol(stats, nullptr, 10) != 0;
     }
+    if (Common::GuestTimeFreeze::Virtual()) {
+        if (is_multicore) {
+            LOG_INFO(Core_Timing, "EDEN_NX2_GUEST_TIME_LOCK=2: virtual guest clock");
+        } else {
+            LOG_ERROR(Core_Timing, "EDEN_NX2_GUEST_TIME_LOCK=2 needs multicore: guest time "
+                                   "follows the single core's ticks");
+        }
+    }
     if (is_multicore) {
         timer_thread = std::jthread([this](std::stop_token stop_token) {
             Common::SetCurrentThreadName("HostTiming");
@@ -181,6 +197,11 @@ void CoreTiming::Initialize(std::function<void()>&& on_thread_init_) {
                 Common::PinCurrentThread(Common::PinnedRole::GuestCore);
             }
             on_thread_init();
+            // EDEN_NX2_GUEST_TIME_LOCK=2: this thread moves the virtual guest clock on.
+            const bool virtual_time = Common::GuestTimeFreeze::Virtual();
+            if (virtual_time) {
+                Common::GuestTimeFreeze::SetVirtualTimer(&event);
+            }
             has_started = true;
 
             // base frequency in MHz: 1ns (10^-9) = 1GHz (10^9)
@@ -189,7 +210,11 @@ void CoreTiming::Initialize(std::function<void()>&& on_thread_init_) {
                     paused_set = false;
                     if (const NextEvents next = AdvanceEvents(); next.next) {
                         // There are more events left in the queue, wait until the next event.
-                        WaitForEvent(*next.next, next.one_shot);
+                        if (virtual_time) {
+                            Common::GuestTimeFreeze::VirtualWait(*next.next);
+                        } else {
+                            WaitForEvent(*next.next, next.one_shot);
+                        }
                     } else {
                         // Queue is empty, wait until another event is scheduled and signals us to
                         // continue.
@@ -292,6 +317,7 @@ void CoreTiming::ScheduleEvent(std::chrono::nanoseconds ns_into_future,
         auto h{event_queue.emplace(
             Event{next_time.count(), event_fifo_id++, event_type, 0, event_type.get()})};
         (*h).handle = h;
+        LowerVirtualLimit(next_time.count());
     }
 
     event.Set();
@@ -305,6 +331,7 @@ void CoreTiming::RescheduleEvent(std::chrono::nanoseconds ns_into_future,
         const auto next_time{absolute_time ? ns_into_future : GetGlobalTimeNs() + ns_into_future};
         const s64 target_ns = next_time.count();
         const EventType* const target_ptr = event_type.get();
+        LowerVirtualLimit(target_ns);
 
         event_type->sequence_number++;
 
@@ -374,6 +401,7 @@ void CoreTiming::ScheduleLoopingEvent(std::chrono::nanoseconds start_time,
         auto h{event_queue.emplace(Event{next_time.count(), event_fifo_id++, event_type,
                                          resched_time.count(), event_type.get()})};
         (*h).handle = h;
+        LowerVirtualLimit(next_time.count());
     }
 
     event.Set();
@@ -528,6 +556,11 @@ CoreTiming::NextEvents CoreTiming::AdvanceEvents() {
         global_timer = GetGlobalTimeNs().count();
     }
 
+    if (Common::GuestTimeFreeze::Virtual() && is_multicore) {
+        // Under basic_lock, as the schedulers lower it: guest clock reads stop at the next event.
+        Common::GuestTimeFreeze::SetVirtualLimit(
+            event_queue.empty() ? (std::numeric_limits<s64>::max)() : event_queue.top().time);
+    }
     if (event_queue.empty()) {
         return {};
     }
@@ -547,6 +580,7 @@ void CoreTiming::Reset() {
     // the frontend at boot).
     if (timer_thread.joinable()) {
         timer_thread.request_stop();
+        Common::GuestTimeFreeze::SetVirtualTimer(nullptr);
     }
     pause_event.Set();
     event.Set();

@@ -20,6 +20,7 @@
 #include <boost/container/small_vector.hpp>
 
 #include "common/assert.h"
+#include "common/cpu_features.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "common/settings_enums.h"
@@ -388,9 +389,26 @@ struct GPU::Impl {
     void Start() {
         Settings::UpdateGPUAccuracy();
         gpu_thread.StartThread(*renderer, renderer->Context(), scheduler);
+        if (Common::GuestTimeFreeze::Virtual()) {
+            Common::GuestTimeFreeze::SetGpuPendingProbe(&GuestWorkPending, this);
+        }
+    }
+
+    /// EDEN_NX2_GUEST_TIME_LOCK=2: guest time waits while the GPU has guest work it can run, so
+    /// the guest sees it done at the same guest time in every run. A channel suspended on a
+    /// semaphore waits for the guest instead.
+    static bool GuestWorkPending(void* context, u64& progress) {
+        auto* const impl = static_cast<Impl*>(context);
+        if (impl->scheduler.HasPendingChannelsAnyThread()) {
+            return false;
+        }
+        auto& split = VideoCommon::GpuSplit::Get();
+        progress = impl->gpu_thread.Progress() + split.Progress();
+        return impl->gpu_thread.Pending() || split.Pending();
     }
 
     void NotifyShutdown() {
+        Common::GuestTimeFreeze::SetGpuPendingProbe(nullptr, nullptr);
         gpu_thread.NotifyShutdown();
         // Ends a recording while guest memory and the SMMU it holds references in still exist.
         VideoCommon::GpuTrace::OnGpuShutdown();

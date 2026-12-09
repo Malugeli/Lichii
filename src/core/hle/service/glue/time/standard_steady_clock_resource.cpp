@@ -5,6 +5,7 @@
 
 #include <chrono>
 
+#include "common/cpu_features.h"
 #include "common/settings.h"
 #include "core/core.h"
 #include "core/core_timing.h"
@@ -18,9 +19,11 @@ namespace {
 [[maybe_unused]] constexpr u32 Max77620RtcSession = 0x3B000001;
 
 Result GetTimeInSeconds(Core::System& system, s64& out_time_s) {
-    out_time_s = std::chrono::duration_cast<std::chrono::seconds>(
-                     std::chrono::system_clock::now().time_since_epoch())
-                     .count();
+    // EDEN_NX2_GUEST_TIME_LOCK=2: a fixed date plus guest time, the same in every run.
+    out_time_s = Common::GuestTimeFreeze::VirtualRtcSeconds().value_or(
+        std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
 
     if (Settings::values.custom_rtc_enabled) {
         out_time_s += Settings::values.custom_rtc_offset.GetValue();

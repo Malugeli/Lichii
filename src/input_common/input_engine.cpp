@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "common/guest_present_hook.h"
 #include "common/logging.h"
 #include "common/assert.h"
 #include "input_common/input_engine.h"
@@ -37,7 +38,18 @@ void InputEngine::PreSetMotion(const PadIdentifier& identifier, int motion) {
     controller.motions.try_emplace(motion);
 }
 
+namespace {
+// While the gameplay harness plays a script, only the TAS engine reaches the guest: keyboard,
+// mouse, touch and controllers are dropped (Common::TasHarness::Playing).
+bool DroppedByHarness(const std::string& engine) {
+    return ::Common::TasHarness::Playing() && engine != "tas";
+}
+} // namespace
+
 void InputEngine::SetButton(const PadIdentifier& identifier, int button, bool value) {
+    if (DroppedByHarness(input_engine)) {
+        return;
+    }
     {
         std::scoped_lock lock{mutex};
         ControllerData& controller = controller_list.at(identifier);
@@ -49,6 +61,9 @@ void InputEngine::SetButton(const PadIdentifier& identifier, int button, bool va
 }
 
 void InputEngine::SetHatButton(const PadIdentifier& identifier, int button, u8 value) {
+    if (DroppedByHarness(input_engine)) {
+        return;
+    }
     {
         std::scoped_lock lock{mutex};
         ControllerData& controller = controller_list.at(identifier);
@@ -60,6 +75,9 @@ void InputEngine::SetHatButton(const PadIdentifier& identifier, int button, u8 v
 }
 
 void InputEngine::SetAxis(const PadIdentifier& identifier, int axis, f32 value) {
+    if (DroppedByHarness(input_engine)) {
+        return;
+    }
     {
         std::scoped_lock lock{mutex};
         ControllerData& controller = controller_list.at(identifier);
@@ -93,6 +111,9 @@ void InputEngine::SetColor(const PadIdentifier& identifier, Common::Input::BodyC
 }
 
 void InputEngine::SetMotion(const PadIdentifier& identifier, int motion, const BasicMotion& value) {
+    if (DroppedByHarness(input_engine)) {
+        return;
+    }
     {
         std::scoped_lock lock{mutex};
         ControllerData& controller = controller_list.at(identifier);

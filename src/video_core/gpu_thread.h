@@ -105,6 +105,7 @@ struct SynchState final {
     std::mutex write_lock;
     CommandQueue queue;
     u64 last_fence{};
+    std::atomic<u64> pushed_fence{}; ///< last_fence, readable without write_lock
     std::atomic<u64> signaled_fence{};
     std::condition_variable_any cv;
 };
@@ -137,6 +138,16 @@ public:
     void Run(std::function<void()>&& func, bool is_async, bool before_later_reads = false);
 
     void NotifyShutdown();
+
+    /// Whether commands pushed so far have yet to run (any thread).
+    [[nodiscard]] bool Pending() const {
+        return state.pushed_fence.load(std::memory_order_acquire) !=
+               state.signaled_fence.load(std::memory_order_acquire);
+    }
+    /// Changes as the GPU thread finishes commands.
+    [[nodiscard]] u64 Progress() const {
+        return state.signaled_fence.load(std::memory_order_acquire);
+    }
 
 private:
     /// Pushes a command to be executed by the GPU thread

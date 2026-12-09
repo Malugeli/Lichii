@@ -32,6 +32,7 @@
 #include "common/common_types.h"
 #include "common/cpu_features.h"
 #include "common/logging.h"
+#include "common/thread.h"
 
 #ifdef ARCHITECTURE_x86_64
 #include "common/x64/rdtsc.h"
@@ -263,25 +264,39 @@ WallClock::WallClock(bool invariant_, u64 rdtsc_frequency_) noexcept
     , invariant{invariant_}
 {}
 
+namespace {
+bool VirtualMode();
+s64 ReadVirtual();
+} // namespace
+
 std::chrono::nanoseconds WallClock::GetTimeNS() const {
+    if (VirtualMode())
+        return std::chrono::nanoseconds{ReadVirtual()};
     if (!invariant)
         return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch());
     return std::chrono::nanoseconds{MultiplyHigh(GetUptime(), ns_rdtsc_factor)};
 }
 
 std::chrono::microseconds WallClock::GetTimeUS() const {
+    if (VirtualMode())
+        return std::chrono::microseconds{ReadVirtual() / 1'000};
     if (!invariant)
         return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch());
     return std::chrono::microseconds{MultiplyHigh(GetUptime(), us_rdtsc_factor)};
 }
 
 std::chrono::milliseconds WallClock::GetTimeMS() const {
+    if (VirtualMode())
+        return std::chrono::milliseconds{ReadVirtual() / 1'000'000};
     if (!invariant)
         return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch());
     return std::chrono::milliseconds{MultiplyHigh(GetUptime(), ms_rdtsc_factor)};
 }
 
 s64 WallClock::GetCNTPCT() const {
+    if (VirtualMode())
+        return static_cast<s64>(MultiplyAndDivide64(static_cast<u64>(ReadVirtual()),
+                                                    GetGuestCNTFRQ(), NsRatio::den));
     if (!invariant)
         return MultiplyAndDivide64(GetUptime(), GetGuestCNTFRQ(), NsRatio::den);
     return MultiplyHigh(GetUptime(), cntpct_rdtsc_factor.load(std::memory_order_relaxed));
@@ -296,6 +311,9 @@ void WallClock::SetGuestCNTFRQ(u64 frequency) {
 }
 
 s64 WallClock::GetGPUTick() const {
+    if (VirtualMode())
+        return static_cast<s64>(
+            MultiplyAndDivide64(static_cast<u64>(ReadVirtual()), GPUTickFreq, NsRatio::den));
     if (!invariant)
         return GetUptime() * NsToGPUTickRatio::num / NsToGPUTickRatio::den;
     return MultiplyHigh(GetUptime(), gputick_rdtsc_factor);
@@ -337,8 +355,16 @@ bool LockMode() {
     static const bool lock = EnvOn("EDEN_NX2_GUEST_TIME_LOCK");
     return lock;
 }
+bool VirtualMode() {
+    static const bool on = [] {
+        const char* const value = std::getenv("EDEN_NX2_GUEST_TIME_LOCK");
+        return value != nullptr && value[0] == '2';
+    }();
+    return on;
+}
 bool FreezeMode() {
-    static const bool freeze = EnvOn("EDEN_NX2_GUEST_TIME_FREEZE") && !LockMode();
+    static const bool freeze =
+        EnvOn("EDEN_NX2_GUEST_TIME_FREEZE") && !LockMode() && !VirtualMode();
     return freeze;
 }
 // Guest uptime now, before the monotonic clamp (lock mode: capped at one frame past the present).
@@ -359,11 +385,182 @@ void AdvanceCap(GuestTimeState& s, s64 raw) {
     s.capped_since.store(0, std::memory_order_relaxed);
     s.cap.store(now + s.frame_ticks, std::memory_order_release);
 }
+
+// EDEN_NX2_GUEST_TIME_LOCK=2 (GuestTimeFreeze::Virtual): guest time in ns, moved only by guest
+// clock reads on guest cores and by the timing thread when the guest waits for its next event.
+constexpr s64 VirtualStartNs = 10'000'000'000; // Guest time at boot, the same in every run
+s64 EnvNumber(const char* name, s64 fallback) {
+    const char* const text = std::getenv(name);
+    return text != nullptr && text[0] != '\0' ? std::strtoll(text, nullptr, 10) : fallback;
+}
+s64 HostNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+// What keeps the timing thread from moving guest time on to the next event.
+enum class Hold { None, Cores, Scope, Gpu };
+struct VirtualClock {
+    std::atomic<s64> now{VirtualStartNs};
+    std::atomic<s64> limit{std::numeric_limits<s64>::max()}; // reads stop here: the next event
+    std::atomic<int> cores{};       // guest core threads
+    std::atomic<int> idle{};        // of them in PhysicalCore::Idle and not interrupted
+    std::atomic<u64> idle_exits{};  // wake-ups, to see one that raced a check
+    std::atomic<Event*> timer{};
+    std::mutex probe_mutex;
+    GuestTimeFreeze::GpuPendingProbe probe{}; // guarded by probe_mutex
+    void* probe_context{};
+    const s64 quantum = std::max<s64>(0, EnvNumber("EDEN_NX2_GUEST_TIME_LOCK_READ_NS", 50));
+    const s64 stuck_ns =
+        std::max<s64>(1, EnvNumber("EDEN_NX2_GUEST_TIME_LOCK_STUCK_MS", 1000)) * 1'000'000;
+    const u64 log_every =
+        static_cast<u64>(std::max<s64>(1, EnvNumber("EDEN_NX2_GUEST_TIME_LOCK_LOG", 500)));
+    const s64 gpu_stall_ns =
+        std::max<s64>(1, EnvNumber("EDEN_NX2_GUEST_TIME_LOCK_GPU_STALL_MS", 250)) * 1'000'000;
+    // Timing thread only.
+    bool paced{};
+    bool gpu_pending{};     // at the last check
+    bool gpu_stalled{};     // ...and its queued work stopped moving
+    u64 gpu_progress{};     // the probe's progress value then
+    s64 gpu_progress_host{}; // host time it last changed
+    s64 host_offset{}; // guest time t is due at host time t + host_offset
+    s64 seen{};        // guest time at the last check, and the host time it last changed
+    s64 seen_host{};
+    // For the log.
+    std::atomic<s64> jumped_ns{};
+    std::atomic<s64> forced_ns{};
+    std::atomic<s64> lag_ns{}; // host time the guest clock fell behind and did not make up
+    std::atomic<u64> jumps{};
+    std::atomic<u64> forced{};
+    std::atomic<s64> wait_cores_ns{};
+    std::atomic<s64> wait_scope_ns{};
+    std::atomic<s64> wait_gpu_ns{};
+    std::atomic<u64> gpu_stalls{};
+    std::atomic<u64> presents{};
+};
+VirtualClock& VClock() {
+    static VirtualClock clock;
+    return clock;
+}
+thread_local bool t_guest_core{};
+
+void WakeVirtualTimer(VirtualClock& c) {
+    if (Event* const timer = c.timer.load(std::memory_order_acquire)) {
+        timer->Set();
+    }
+}
+
+// Guest time now. A read on a guest core moves it on by the read quantum, up to the next event.
+s64 ReadVirtual() {
+    VirtualClock& c = VClock();
+    s64 v = c.now.load(std::memory_order_acquire);
+    if (!t_guest_core || c.quantum == 0) {
+        return v;
+    }
+    while (true) {
+        const s64 limit = c.limit.load(std::memory_order_acquire);
+        if (v >= limit) {
+            return v;
+        }
+        const s64 next = std::min(v + c.quantum, limit);
+        if (c.now.compare_exchange_weak(v, next, std::memory_order_acq_rel,
+                                        std::memory_order_acquire)) {
+            if (next == limit) {
+                WakeVirtualTimer(c); // the next event is due
+            }
+            return next;
+        }
+    }
+}
+
+Hold Holding(VirtualClock& c, s64 host) {
+    const u64 exits = c.idle_exits.load(std::memory_order_acquire);
+    const int cores = c.cores.load(std::memory_order_acquire);
+    if (cores == 0 || c.idle.load(std::memory_order_acquire) < cores) {
+        return Hold::Cores;
+    }
+    if (State().busy.load(std::memory_order_acquire) != 0) {
+        return Hold::Scope;
+    }
+    u64 progress = 0;
+    bool gpu_pending;
+    {
+        std::scoped_lock lock{c.probe_mutex};
+        gpu_pending = c.probe != nullptr && c.probe(c.probe_context, progress);
+    }
+    if (!gpu_pending) {
+        c.gpu_pending = false;
+    } else if (!c.gpu_pending || progress != c.gpu_progress) {
+        c.gpu_pending = true;
+        c.gpu_stalled = false;
+        c.gpu_progress = progress;
+        c.gpu_progress_host = host;
+        return Hold::Gpu;
+    } else if (host - c.gpu_progress_host < c.gpu_stall_ns) {
+        return Hold::Gpu;
+    } else if (!c.gpu_stalled) {
+        // Queued work that does not move waits on the guest (a fence hold only a later list
+        // releases, a wait the probe can't see): holding guest time for it would hang.
+        c.gpu_stalled = true;
+        const u64 stalls = c.gpu_stalls.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (stalls <= 16 || stalls % 256 == 0) {
+            LOG_WARNING(Common,
+                        "GUEST TIME GPU stall #{}: queued GPU work made no progress for {} ms; "
+                        "guest time goes on without it",
+                        stalls, (host - c.gpu_progress_host) / 1'000'000);
+        }
+    }
+    // A core woken meanwhile (the GPU finishing signals the guest before it reports idle) runs
+    // at the time it woke at.
+    if (c.idle_exits.load(std::memory_order_acquire) != exits ||
+        c.idle.load(std::memory_order_acquire) < cores) {
+        return Hold::Cores;
+    }
+    return Hold::None;
+}
+
+// Timing thread: moves guest time from v to target, late_ns after the host time it was due at.
+void AdvanceVirtual(VirtualClock& c, s64 v, s64 target, s64 host, s64 late_ns, bool forced) {
+    if (!c.now.compare_exchange_strong(v, target, std::memory_order_acq_rel)) {
+        return; // a read moved it meanwhile: the caller looks again
+    }
+    (forced ? c.forced_ns : c.jumped_ns).fetch_add(target - v, std::memory_order_relaxed);
+    (forced ? c.forced : c.jumps).fetch_add(1, std::memory_order_relaxed);
+    if (late_ns > 0) {
+        // The host fell behind (the guest computed, the host stalled): go on from now.
+        c.host_offset += late_ns;
+        c.lag_ns.fetch_add(late_ns, std::memory_order_relaxed);
+    }
+    c.seen = target;
+    c.seen_host = host;
+}
+
+void LogVirtualPresent(VirtualClock& c) {
+    const u64 present = c.presents.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (present > 3 && present % c.log_every != 0) {
+        return;
+    }
+    const auto ms = [](s64 ns) { return static_cast<double>(ns) / 1e6; };
+    const s64 guest = c.now.load(std::memory_order_acquire) - VirtualStartNs;
+    const s64 jumped = c.jumped_ns.load(std::memory_order_relaxed);
+    const s64 forced = c.forced_ns.load(std::memory_order_relaxed);
+    LOG_INFO(Common,
+             "GUEST TIME present {} guest_ms={:.3f} event_ms={:.3f} read_ms={:.3f} forced={} "
+             "forced_ms={:.3f} jumps={} held_ms={:.1f} waited_ms cores/scope/gpu={:.1f}/{:.1f}/{:.1f} "
+             "gpu_stalls={}",
+             present, ms(guest), ms(jumped), ms(guest - jumped - forced),
+             c.forced.load(std::memory_order_relaxed), ms(forced),
+             c.jumps.load(std::memory_order_relaxed), ms(c.lag_ns.load(std::memory_order_relaxed)),
+             ms(c.wait_cores_ns.load(std::memory_order_relaxed)),
+             ms(c.wait_scope_ns.load(std::memory_order_relaxed)),
+             ms(c.wait_gpu_ns.load(std::memory_order_relaxed)),
+             c.gpu_stalls.load(std::memory_order_relaxed));
+}
 } // namespace
 
 namespace GuestTimeFreeze {
 bool Enabled() {
-    return FreezeMode() || LockMode();
+    return FreezeMode() || LockMode() || VirtualMode();
 }
 
 void Begin() {
@@ -382,7 +579,9 @@ void Begin() {
 void End() {
     GuestTimeState& s = State();
     std::scoped_lock lock{s.mutex};
-    s.busy.fetch_sub(1, std::memory_order_relaxed);
+    if (s.busy.fetch_sub(1, std::memory_order_relaxed) == 1 && VirtualMode()) {
+        WakeVirtualTimer(VClock());
+    }
     if (--s.depth != 0 || !FreezeMode()) {
         return;
     }
@@ -396,6 +595,10 @@ void End() {
 }
 
 void OnGuestPresent() {
+    if (VirtualMode()) {
+        LogVirtualPresent(VClock());
+        return;
+    }
     if (!LockMode()) {
         return;
     }
@@ -416,11 +619,135 @@ void OnGuestPresent() {
 }
 
 s64 HeldTicks() {
+    if (VirtualMode()) {
+        return static_cast<s64>(g_wall_clock.NsToTicks(
+            std::chrono::nanoseconds{VClock().lag_ns.load(std::memory_order_relaxed)}));
+    }
     return State().held.load(std::memory_order_relaxed);
+}
+
+bool Virtual() {
+    return VirtualMode();
+}
+
+void MarkGuestCoreThread() {
+    t_guest_core = true;
+    VClock().cores.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void IdleEnter() {
+    VirtualClock& c = VClock();
+    if (c.idle.fetch_add(1, std::memory_order_acq_rel) + 1 >=
+        c.cores.load(std::memory_order_acquire)) {
+        WakeVirtualTimer(c);
+    }
+}
+
+void IdleExit() {
+    VirtualClock& c = VClock();
+    // Counted before the core leaves the idle count, so a check that read both sees one of them.
+    c.idle_exits.fetch_add(1, std::memory_order_acq_rel);
+    c.idle.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+void SetVirtualTimer(Event* event) {
+    VClock().timer.store(event, std::memory_order_release);
+}
+
+void SetVirtualLimit(s64 ns) {
+    VClock().limit.store(ns, std::memory_order_release);
+}
+
+void LowerVirtualLimit(s64 ns) {
+    std::atomic<s64>& limit = VClock().limit;
+    s64 current = limit.load(std::memory_order_acquire);
+    while (ns < current &&
+           !limit.compare_exchange_weak(current, ns, std::memory_order_acq_rel)) {
+    }
+}
+
+void VirtualWait(s64 next_ns) {
+    VirtualClock& c = VClock();
+    Event* const timer = c.timer.load(std::memory_order_acquire);
+    if (timer == nullptr) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        return;
+    }
+    const s64 v = c.now.load(std::memory_order_acquire);
+    if (v >= next_ns) {
+        return;
+    }
+    const s64 host = HostNs();
+    if (!c.paced) {
+        c.paced = true;
+        c.host_offset = host - v;
+        c.seen = v;
+        c.seen_host = host;
+    }
+    if (v != c.seen) {
+        c.seen = v;
+        c.seen_host = host;
+    }
+    // An event scheduled since the caller read its queue lowered the limit.
+    const s64 target = std::min(next_ns, c.limit.load(std::memory_order_acquire));
+    if (target <= v) {
+        return;
+    }
+    const Hold hold = Holding(c, host);
+    if (hold == Hold::None) {
+        // The guest waits for the event: it gets there no sooner than the host's clock does.
+        const s64 due = target + c.host_offset;
+        if (host < due) {
+            timer->WaitFor(std::chrono::nanoseconds{std::min<s64>(due - host, 2'000'000)});
+            return;
+        }
+        AdvanceVirtual(c, v, target, host, host - due, false);
+        return;
+    }
+    // Before the guest cores run (cores == 0) guest time waits for them. A scope (a GPU drain, a
+    // hitch) ends with host work alone: it gets ten times as long, so only a hang steps it.
+    const s64 stuck_after = hold == Hold::Scope ? c.stuck_ns * 10 : c.stuck_ns;
+    if (c.cores.load(std::memory_order_acquire) != 0 && host - c.seen_host >= stuck_after) {
+        const u64 forced = c.forced.load(std::memory_order_relaxed) + 1;
+        if (forced <= 16 || forced % 256 == 0) {
+            LOG_WARNING(Common,
+                        "GUEST TIME forced step #{} of {:.3f} ms to the next event: no guest time "
+                        "for {} ms of host time ({})",
+                        forced, static_cast<double>(target - v) / 1e6,
+                        (host - c.seen_host) / 1'000'000,
+                        hold == Hold::Gpu     ? "the GPU has queued work"
+                        : hold == Hold::Scope ? "a GPU drain or hitch scope is open"
+                                              : "guest cores run without reading the clock");
+        }
+        AdvanceVirtual(c, v, target, host, std::max<s64>(0, host - (target + c.host_offset)),
+                       true);
+        return;
+    }
+    timer->WaitFor(std::chrono::microseconds{hold == Hold::Cores ? 500 : 100});
+    const s64 waited = HostNs() - host;
+    (hold == Hold::Gpu ? c.wait_gpu_ns : hold == Hold::Scope ? c.wait_scope_ns : c.wait_cores_ns)
+        .fetch_add(waited, std::memory_order_relaxed);
+}
+
+void SetGpuPendingProbe(GpuPendingProbe probe, void* context) {
+    VirtualClock& c = VClock();
+    std::scoped_lock lock{c.probe_mutex};
+    c.probe = probe;
+    c.probe_context = context;
+}
+
+std::optional<s64> VirtualRtcSeconds() {
+    if (!VirtualMode()) {
+        return std::nullopt;
+    }
+    static const s64 start = EnvNumber("EDEN_NX2_GUEST_TIME_LOCK_RTC", 1'767'225'600);
+    return start + (VClock().now.load(std::memory_order_acquire) - VirtualStartNs) / 1'000'000'000;
 }
 } // namespace GuestTimeFreeze
 
 s64 WallClock::GetUptime() const {
+    if (VirtualMode())
+        return static_cast<s64>(NsToTicks(std::chrono::nanoseconds{ReadVirtual()}));
     if (!FreezeMode() && !LockMode())
         return RawUptime(invariant);
     GuestTimeState& s = State();

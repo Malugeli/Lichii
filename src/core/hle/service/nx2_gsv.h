@@ -48,6 +48,7 @@
 #include "video_core/gpu.h"
 #include "video_core/gpu_split.h"
 #include "video_core/framebuffer_config.h"
+#include "common/cpu_features.h"
 #include "core/core_timing.h"
 #include "core/hle/kernel/k_client_session.h"
 #include "core/hle/kernel/k_process.h"
@@ -2171,10 +2172,12 @@ private:
             release->on_composited();
         }
         const auto composited = std::chrono::steady_clock::now();
+        const auto composited_pacer = PacerNow();
         if (!release) {
             PaceToVblank(pacing);
-        } else if (composited < hold_until) {
-            SleepFor(std::chrono::duration_cast<std::chrono::nanoseconds>(hold_until - composited));
+        } else if (composited_pacer < hold_until) {
+            SleepFor(std::chrono::duration_cast<std::chrono::nanoseconds>(hold_until -
+                                                                          composited_pacer));
         }
         const auto paced = std::chrono::steady_clock::now();
         if (const u32 recorder = w[18] & 0xf; recorder != 0) {
@@ -2296,14 +2299,14 @@ private:
                     m_release_module->GetContainer().GetSyncpointManager().FreeSyncpoint(id);
                 });
         }
-        hold_until = std::chrono::steady_clock::now() + m_releases->RunAhead();
+        hold_until = PacerNow() + m_releases->RunAhead();
         // Deadlines keep the pacer's interval and catch-up; CoreTiming has another epoch, so the
         // queue gets the time left.
         Nx2PresentPacer pacer{m_present_pacer};
         std::chrono::nanoseconds wait{};
         bool reset = false;
         if (pacing) {
-            const auto now = std::chrono::steady_clock::now();
+            const auto now = PacerNow();
             const auto step = pacer.Advance(now, pacing->interval);
             wait = std::chrono::duration_cast<std::chrono::nanoseconds>(step.deadline - now);
             reset = step.reset;
@@ -2697,12 +2700,23 @@ private:
         return PresentPacing{interval, unpaced_cap != 0};
     }
 
+    /// The present pacer's clock: the host's, or with EDEN_NX2_GUEST_TIME_LOCK=2 guest time, so
+    /// the guest sleeps the same in every run (the virtual clock keeps real time itself).
+    std::chrono::steady_clock::time_point PacerNow() const {
+        if (Common::GuestTimeFreeze::Virtual()) {
+            return std::chrono::steady_clock::time_point{
+                std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                    system.CoreTiming().GetGlobalTimeNs())};
+        }
+        return std::chrono::steady_clock::now();
+    }
+
     /// Holds this present until its deadline from the pacer.
     void PaceToVblank(const std::optional<PresentPacing>& pacing) {
         if (!pacing) {
             return;
         }
-        const auto now = std::chrono::steady_clock::now();
+        const auto now = PacerNow();
         const auto step = m_present_pacer.Advance(now, pacing->interval);
         if (Common::DkbFrameTrace::Enabled()) {
             m_frame_trace.deadline_reset = step.reset;

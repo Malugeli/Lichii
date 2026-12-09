@@ -334,8 +334,9 @@ struct System::Impl {
         }
 
         const auto posix_time = std::chrono::system_clock::now().time_since_epoch();
-        const s64 current_time =
-            std::chrono::duration_cast<std::chrono::seconds>(posix_time).count();
+        // EDEN_NX2_GUEST_TIME_LOCK=2: the same date in every run.
+        const s64 current_time = Common::GuestTimeFreeze::VirtualRtcSeconds().value_or(
+            std::chrono::duration_cast<std::chrono::seconds>(posix_time).count());
         const s64 target_time = current_time + time_offset;
         const u64 new_time = static_cast<u64>((std::max<s64>)(0, target_time));
 

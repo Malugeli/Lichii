@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <mutex>
 
 #include "common/common_types.h"
@@ -39,3 +40,40 @@ inline void Notify(u64 present) {
 }
 
 } // namespace Common::GuestPresentHook
+
+namespace Common::TasHarness {
+
+/// Set while the gameplay harness plays a script (EDEN_NX2_TAS_PLAY): input engines other than
+/// the TAS one drop their updates, so a key or controller touched in the test window can't steer
+/// the route.
+inline std::atomic<bool> g_playing{};
+
+[[nodiscard]] inline bool Playing() {
+    return g_playing.load(std::memory_order_relaxed);
+}
+
+/// Writes the guest's controller state now instead of at the next HID update (hid_core sets it;
+/// EDEN_NX2_GUEST_TIME_LOCK=2 calls it after each script line), so the line the guest reads in a
+/// frame does not depend on when the HID timer runs.
+struct InputFlush {
+    std::mutex mutex;
+    void (*callback)(void* context){};
+    void* context{};
+};
+
+inline InputFlush g_input_flush;
+
+inline void SetInputFlush(void (*callback)(void* context), void* context) {
+    std::scoped_lock lock{g_input_flush.mutex};
+    g_input_flush.callback = callback;
+    g_input_flush.context = context;
+}
+
+inline void FlushInput() {
+    std::scoped_lock lock{g_input_flush.mutex};
+    if (g_input_flush.callback != nullptr) {
+        g_input_flush.callback(g_input_flush.context);
+    }
+}
+
+} // namespace Common::TasHarness

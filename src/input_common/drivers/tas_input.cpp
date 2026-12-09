@@ -8,6 +8,7 @@
 #include <sstream>
 #include <fmt/ranges.h>
 
+#include "common/cpu_features.h"
 #include "common/fs/file.h"
 #include "common/fs/fs_types.h"
 #include "common/fs/path_util.h"
@@ -72,6 +73,7 @@ Tas::Tas(std::string input_engine_) : InputEngine(std::move(input_engine_)) {
 Tas::~Tas() {
     if (harness_record || harness_play) {
         Common::GuestPresentHook::Set(nullptr, nullptr);
+        Common::TasHarness::g_playing.store(false, std::memory_order_relaxed);
     }
     if (harness_record_file != nullptr) {
         std::fclose(harness_record_file);
@@ -94,6 +96,8 @@ void Tas::StartHarness() {
             Common::FS::ReadStringFromFile(std::string{play}, Common::FS::FileType::BinaryFile);
         harness_script = ParseTasText(text);
         harness_play = true;
+        // Only the script steers the guest from here on (InputEngine drops other engines).
+        Common::TasHarness::g_playing.store(true, std::memory_order_relaxed);
         LOG_INFO(Input, "TAS HARNESS play: {} frames from {}", harness_script.size(), play);
         if (harness_script.empty()) {
             LOG_ERROR(Input, "TAS HARNESS play: script {} is empty or missing", play);
@@ -150,6 +154,9 @@ void Tas::OnGuestPresent(u64 present) {
         const TASCommand& command = harness_script[frame];
         ApplyCommand(0, command); // Player 1
         ApplyCommand(8, command); // Handheld
+        if (Common::GuestTimeFreeze::Virtual()) {
+            Common::TasHarness::FlushInput();
+        }
         current_command = static_cast<size_t>(frame + 1);
         if (frame == 0 || (frame + 1) % 3600 == 0) {
             LOG_INFO(Input, "TAS HARNESS play frame {}/{} (guest present {})", frame + 1,
@@ -159,6 +166,10 @@ void Tas::OnGuestPresent(u64 present) {
     }
     harness_play_done = true;
     ClearInput();
+    if (Common::GuestTimeFreeze::Virtual()) {
+        Common::TasHarness::FlushInput();
+    }
+    Common::TasHarness::g_playing.store(false, std::memory_order_relaxed);
     LOG_INFO(Input, "TAS HARNESS play finished: {} frames (guest present {})",
              harness_script.size(), present);
 }

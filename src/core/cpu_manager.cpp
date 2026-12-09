@@ -9,6 +9,7 @@
 
 #include "core/cpu_manager.h"
 
+#include "common/cpu_features.h"
 #include "common/dkb_cpu_trace.h"
 #include "common/fiber.h"
 #include "common/scope_exit.h"
@@ -226,6 +227,7 @@ void CpuManager::RunThread(std::stop_token token, std::size_t core) {
     if (!gpu_barrier->Sync(token)) {
         return;
     }
+    Common::GuestTimeFreeze::MarkGuestCoreThread();
 
     if (!is_async_gpu && !is_multicore) {
         system.GPU().ObtainContext();

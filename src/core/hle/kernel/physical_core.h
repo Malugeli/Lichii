@@ -79,6 +79,8 @@ private:
     std::atomic<bool> m_is_interrupted{};
     bool m_is_sleeping_on_cv{};
     bool m_is_single_core{};
+    // EDEN_NX2_GUEST_TIME_LOCK=2: counted idle for the virtual guest clock until woken (m_guard).
+    bool m_virtual_idle{};
 
     mutable const KThread* m_loaded_thread{};
     mutable const KProcess* m_loaded_process{};

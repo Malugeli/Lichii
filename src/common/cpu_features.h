@@ -17,6 +17,8 @@
 
 namespace Common {
 
+class Event;
+
 class WallClock {
 public:
     static constexpr u64 CNTFRQ = 19'200'000;         // CNTPCT_EL0 Frequency = 19.2 MHz
@@ -213,6 +215,44 @@ void End();
 void OnGuestPresent();
 /// Total guest time held back so far, in host ticks (for the log).
 [[nodiscard]] s64 HeldTicks();
+
+/// EDEN_NX2_GUEST_TIME_LOCK=2 (gameplay harness, multicore): a virtual guest clock, so a replayed
+/// route sees the same guest time at every guest frame whatever the host's speed. Guest time
+/// never follows the host clock:
+///  - while any guest core runs, it stands still, except that each guest read of the clock on a
+///    guest core moves it on by EDEN_NX2_GUEST_TIME_LOCK_READ_NS (default 50), never past the
+///    next timing event (a game spinning on the clock still gets there);
+///  - when every guest core is idle, no hitch scope is open and the GPU has no queued work, the
+///    timing thread moves it to the next timing event (vsync, timer, thread wake-up), no sooner
+///    than the host's own clock gets there, so the game still runs in real time on a fast host.
+/// A 60 fps game thus sees exactly one vsync period per guest present. Host stalls (pipeline
+/// builds, GPU waits, service work) cost no guest time. If time stood still for
+/// EDEN_NX2_GUEST_TIME_LOCK_STUCK_MS (default 1000) of host time with no hitch scope open, it moves
+/// on to the next event anyway and logs it ("forced"): that is the one host-dependent step left.
+[[nodiscard]] bool Virtual();
+/// Marks the calling thread as a guest core's host thread (CpuManager), whose clock reads move
+/// virtual time on.
+void MarkGuestCoreThread();
+/// A guest core went idle / was woken (PhysicalCore).
+void IdleEnter();
+void IdleExit();
+/// The timing thread's event, woken when the last guest core goes idle (nullptr to clear).
+void SetVirtualTimer(Event* event);
+/// Clock reads on guest cores stop at `ns`, the next timing event (the timing thread, under its
+/// queue lock); LowerVirtualLimit when an earlier event is scheduled.
+void SetVirtualLimit(s64 ns);
+void LowerVirtualLimit(s64 ns);
+/// The timing thread's wait for guest time to reach `next_ns`; it returns early whenever the
+/// caller should look at its queue again.
+void VirtualWait(s64 next_ns);
+/// Whether the GPU still has guest work queued (video_core); nullptr to clear. `progress` gets a
+/// value that changes whenever the GPU moves on: queued work that stops moving for
+/// EDEN_NX2_GUEST_TIME_LOCK_GPU_STALL_MS (default 250) waits on the guest and holds no more.
+using GpuPendingProbe = bool (*)(void* context, u64& progress);
+void SetGpuPendingProbe(GpuPendingProbe probe, void* context);
+/// The real-time clock the guest sees, in seconds since 1970: in virtual mode a fixed start
+/// (EDEN_NX2_GUEST_TIME_LOCK_RTC, default 2026-01-01) plus the guest time since boot.
+[[nodiscard]] std::optional<s64> VirtualRtcSeconds();
 
 class Scope {
 public:

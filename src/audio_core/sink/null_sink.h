@@ -15,6 +15,7 @@
 #include "audio_core/common/common.h"
 #include "audio_core/sink/sink.h"
 #include "audio_core/sink/sink_stream.h"
+#include "common/cpu_features.h"
 #include "common/polyfill_thread.h"
 #include "common/thread.h"
 
@@ -62,15 +63,32 @@ private:
         constexpr std::chrono::microseconds period{TargetSampleCount * 1'000'000ULL /
                                                    TargetSampleRate};
         std::vector<s16> discarded(TargetSampleCount * GetDeviceChannels());
-        auto next = std::chrono::steady_clock::now();
+        // EDEN_NX2_GUEST_TIME_LOCK=2: in guest time, so the game's audio events come at the same
+        // guest times in every run.
+        const bool guest_time = Common::GuestTimeFreeze::Virtual();
+        const auto now = [guest_time] {
+            if (guest_time) {
+                return std::chrono::steady_clock::time_point{
+                    std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                        Common::g_wall_clock.GetTimeNS())};
+            }
+            return std::chrono::steady_clock::now();
+        };
+        auto next = now();
         while (!stop_token.stop_requested()) {
             next += period;
-            std::this_thread::sleep_until(next);
+            if (guest_time) {
+                while (!stop_token.stop_requested() && now() < next) {
+                    std::this_thread::sleep_for(std::chrono::microseconds{250});
+                }
+            } else {
+                std::this_thread::sleep_until(next);
+            }
             if (!paused) {
                 ProcessAudioOutAndRender(discarded, TargetSampleCount);
             }
             // Make up for late wake-ups, but after a host stall skip all but 20 blocks of it.
-            next = (std::max)(next, std::chrono::steady_clock::now() - 20 * period);
+            next = (std::max)(next, now() - 20 * period);
         }
     }
 
