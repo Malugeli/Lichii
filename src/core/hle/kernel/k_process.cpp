@@ -8,6 +8,7 @@
 #include "common/settings.h"
 #include "core/arm/dynarmic/arm_dynarmic.h"
 #include "core/arm/dynarmic/dynarmic_exclusive_monitor.h"
+#include "core/arm/dynarmic/jit_precompile.h"
 #include "core/core.h"
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/k_scoped_resource_reservation.h"
@@ -178,6 +179,7 @@ void KProcess::Finalize(KernelCore& kernel) {
     }
 
     // Clear expensive resources, as the destructor is not called for guest objects.
+    m_jit_precompiler.reset();
     for (auto& interface : m_arm_interfaces) {
         interface.reset();
     }
@@ -1025,6 +1027,10 @@ Result KProcess::Run(KernelCore& kernel, s32 priority, size_t stack_size) {
     // Pass the thread handle to the thread local region.
     this->GetMemory().Write32(GetInteger(main_thread->GetTlsAddress()) + 0x110, thread_handle);
 
+    if (m_jit_precompiler) {
+        m_jit_precompiler->Start(GetInteger(m_code_address));
+    }
+
     // Update our state.
     this->ChangeState(kernel, (state == State::Created) ? State::Running : State::RunningAttached);
     ON_RESULT_FAILURE_2 {
@@ -1360,6 +1366,10 @@ void KProcess::InitializeInterfaces(KernelCore& kernel) {
 #ifdef ARCHITECTURE_x86_64
         if (kernel.IsMulticore()) {
             code_cache = Dynarmic::A64::MakeSharedCodeCache();
+        }
+        if (code_cache && m_is_application && Core::JitPrecompiler::Enabled()) {
+            m_jit_precompiler = std::make_unique<Core::JitPrecompiler>(code_cache, this->GetMemory(),
+                                                                       m_program_id);
         }
 #endif
         for (size_t i = 0; i < Core::Hardware::NUM_CPU_CORES; i++) {

@@ -322,6 +322,37 @@ struct SharedCodeCache final {
     std::atomic<bool> pending_clear{false};
     std::atomic<bool> pending_full_clear{false};
     boost::icl::interval_set<u64> pending_ranges;
+    /// Every block compiled, first compile first, for GetCompiledBlocks.
+    std::vector<PrecompileEntry> compiled;
+    ::Common::unordered_map<u64, size_t> compiled_index;
+
+    void RecordCompiledLocked(const PrecompileEntry& entry) {
+        const auto [it, inserted] = compiled_index.try_emplace(entry.location, compiled.size());
+        if (inserted) {
+            compiled.push_back(entry);
+        } else {
+            compiled[it->second] = entry;
+        }
+    }
+
+    /// Reads a translated block's guest words; false if any can't be read.
+    template<typename ReadCode>
+    static bool ReadBlockWords(const IR::Block& block, ReadCode&& read_code, std::vector<u32>& words) {
+        const u64 start = A64::LocationDescriptor{block.Location()}.PC();
+        const u64 end = A64::LocationDescriptor{block.EndLocation()}.PC();
+        words.clear();
+        if (end <= start || end - start > 64 * 1024) {
+            return false;
+        }
+        for (u64 pc = start; pc < end; pc += 4) {
+            const std::optional<u32> word = read_code(pc);
+            if (!word) {
+                return false;
+            }
+            words.push_back(*word);
+        }
+        return true;
+    }
 
 private:
     void TryClear(UserConfig::Counters* counters) {
@@ -350,6 +381,81 @@ public:
         pending_clear.store(false);
     }
 };
+
+u64 HashGuestCode(const u32* words, size_t count) {
+    u64 h = 0xcbf29ce484222325ULL ^ count;
+    for (size_t i = 0; i < count; ++i) {
+        h = (h ^ words[i]) * 0x100000001b3ULL;
+        h ^= h >> 29;
+    }
+    return h;
+}
+
+std::vector<PrecompileEntry> GetCompiledBlocks(SharedCodeCache* cache) {
+    if (!cache) {
+        return {};
+    }
+    std::shared_lock lock{cache->mutex};
+    return cache->compiled;
+}
+
+bool IsSharedCodeCacheReady(SharedCodeCache* cache) {
+    if (!cache) {
+        return false;
+    }
+    std::shared_lock lock{cache->mutex};
+    return cache->emitter.has_value();
+}
+
+bool PrecompileBlock(SharedCodeCache* cache, const PrecompileEntry& entry,
+                     const std::function<std::optional<u32>(u64)>& read_code, size_t reserve_bytes) {
+    if (!cache || entry.words == 0) {
+        return false;
+    }
+    const IR::LocationDescriptor descriptor{entry.location};
+    const A64::LocationDescriptor arch_descriptor{descriptor};
+    if (arch_descriptor.SingleStepping()) {
+        return false;
+    }
+    if (cache->TryLookupLockFree(descriptor.Value())) {
+        return false;
+    }
+    const UserConfig* conf = nullptr;
+    {
+        std::shared_lock lock{cache->mutex};
+        if (!cache->emitter || cache->pending_clear.load() ||
+            cache->block_of_code->SpaceRemaining() < reserve_bytes) {
+            return false;
+        }
+        if (cache->pending_ranges.empty() && cache->emitter->GetBasicBlock(descriptor)) {
+            return false;
+        }
+        conf = &*cache->conf;
+    }
+
+    const u64 invalidations = cache->invalidations.load();
+    IR::Block block{arch_descriptor};
+    A64::Translate(block, arch_descriptor, read_code, {conf->define_unpredictable_behaviour, conf->wall_clock_cntpct});
+    std::vector<u32> words;
+    if (!SharedCodeCache::ReadBlockWords(block, read_code, words) || words.size() != entry.words ||
+        HashGuestCode(words.data(), words.size()) != entry.hash) {
+        return false;
+    }
+    Optimization::Optimize(block, *conf, cache->polyfill_options);
+
+    std::unique_lock lock{cache->mutex};
+    cache->ApplyRangesLocked();
+    if (invalidations != cache->invalidations.load() || cache->pending_clear.load() ||
+        cache->emitter->GetBasicBlock(descriptor) ||
+        cache->block_of_code->SpaceRemaining() < reserve_bytes) {
+        return false;
+    }
+    cache->block_of_code->EnsureMemoryCommitted(1 * 1024 * 1024);
+    const auto bdesc = cache->emitter->Emit(block);
+    cache->PublishLookupLocked(descriptor.Value(), bdesc.entrypoint);
+    cache->RecordCompiledLocked(entry);
+    return true;
+}
 
 std::shared_ptr<SharedCodeCache> MakeSharedCodeCache() {
 #ifdef DYNARMIC_ENABLE_NO_EXECUTE_SUPPORT
@@ -700,6 +806,7 @@ private:
             auto const arch_descriptor = A64::LocationDescriptor{descriptor};
             ir_block.Reset(arch_descriptor);
             A64::Translate(ir_block, arch_descriptor, get_code, {conf.define_unpredictable_behaviour, conf.wall_clock_cntpct});
+            const bool profile_ok = SharedCodeCache::ReadBlockWords(ir_block, get_code, profile_words);
             Optimization::Optimize(ir_block, conf, cache->polyfill_options);
 
             // Another core may have emitted this exact block while we translated; avoid taking
@@ -739,6 +846,9 @@ private:
 
             const auto bdesc = cache->emitter->Emit(ir_block);
             cache->PublishLookupLocked(descriptor.Value(), bdesc.entrypoint);
+            if (profile_ok && !A64::LocationDescriptor{descriptor}.SingleStepping()) {
+                cache->RecordCompiledLocked({descriptor.Value(), HashGuestCode(profile_words.data(), profile_words.size()), static_cast<u32>(profile_words.size())});
+            }
             if (conf.counters) {
                 ++conf.counters->blocks_compiled;
                 conf.counters->compile_ns += static_cast<std::uint64_t>(
@@ -754,6 +864,7 @@ private:
     }
 
     IR::Block ir_block = {LocationDescriptor(0, FP::FPCR(0), false)};
+    std::vector<u32> profile_words;
     const UserConfig conf;
     A64JitState jit_state;
     std::shared_ptr<SharedCodeCache> cache;

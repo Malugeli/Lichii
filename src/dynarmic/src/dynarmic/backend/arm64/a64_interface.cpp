@@ -323,6 +323,23 @@ std::shared_ptr<SharedCodeCache> MakeSharedCodeCache() {
     return nullptr;
 }
 
+std::uint64_t HashGuestCode(const std::uint32_t*, std::size_t) {
+    return 0;
+}
+
+std::vector<PrecompileEntry> GetCompiledBlocks(SharedCodeCache*) {
+    return {};
+}
+
+bool IsSharedCodeCacheReady(SharedCodeCache*) {
+    return false;
+}
+
+bool PrecompileBlock(SharedCodeCache*, const PrecompileEntry&,
+                     const std::function<std::optional<std::uint32_t>(std::uint64_t)>&, std::size_t) {
+    return false;
+}
+
 std::string Jit::Disassemble() const {
     return impl->Disassemble();
 }

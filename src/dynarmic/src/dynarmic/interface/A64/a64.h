@@ -12,6 +12,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -24,6 +26,32 @@ namespace A64 {
 /// An empty code cache for UserConfig::shared_code_cache (x64 backend only).
 /// Returns nullptr when the backend cannot safely share executable memory.
 std::shared_ptr<SharedCodeCache> MakeSharedCodeCache();
+
+/// A block the shared code cache compiled: its location descriptor and a hash of the guest
+/// instructions it was translated from, so a later boot can compile it ahead of time.
+struct PrecompileEntry {
+    std::uint64_t location;
+    std::uint64_t hash;
+    std::uint32_t words;
+};
+
+/// Hash PrecompileEntry::hash uses over a block's guest instruction words.
+std::uint64_t HashGuestCode(const std::uint32_t* words, std::size_t count);
+
+/// Blocks the cache compiled since it was made, in the order they were first compiled.
+/// Empty when no Jit uses the cache or the backend has no shared cache.
+std::vector<PrecompileEntry> GetCompiledBlocks(SharedCodeCache* cache);
+
+/// Whether a Jit uses the cache, so PrecompileBlock can emit into it.
+bool IsSharedCodeCacheReady(SharedCodeCache* cache);
+
+/// Translates and emits a block from an earlier run into the cache, from any thread, while Jits
+/// run. Skipped when the block exists, its guest code no longer matches `entry.hash` or can't be
+/// read, or less than `reserve_bytes` of code space would remain. `read_code` must be safe to call
+/// from the calling thread. Returns whether the block was emitted.
+bool PrecompileBlock(SharedCodeCache* cache, const PrecompileEntry& entry,
+                     const std::function<std::optional<std::uint32_t>(std::uint64_t)>& read_code,
+                     std::size_t reserve_bytes);
 
 class Jit final {
 public:

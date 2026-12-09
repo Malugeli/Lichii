@@ -22,6 +22,10 @@
 #include "core/hle/kernel/k_thread_local_page.h"
 #include "core/memory.h"
 
+namespace Core {
+class JitPrecompiler;
+}
+
 namespace Kernel {
 
 enum class DebugWatchpointType : u8 {
@@ -81,6 +85,7 @@ private:
     ::Common::unordered_map<u64, u64> m_post_handlers{};
 #endif
     std::unique_ptr<Core::ExclusiveMonitor> m_exclusive_monitor;
+    std::unique_ptr<Core::JitPrecompiler> m_jit_precompiler;
     Core::Memory::Memory m_memory;
     KCapabilities m_capabilities{};
     KProcessAddress m_code_address{};
