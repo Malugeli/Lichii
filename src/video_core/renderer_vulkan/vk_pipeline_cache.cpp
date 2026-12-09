@@ -70,6 +70,7 @@
 #include "video_core/renderer_vulkan/pipeline_helper.h"
 #include "video_core/renderer_vulkan/pipeline_shader_emission.h"
 #include "video_core/renderer_vulkan/pipeline_statistics.h"
+#include "video_core/renderer_vulkan/stage_store.h"
 #include "video_core/renderer_vulkan/vertex_repack.h"
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
 #include "video_core/renderer_vulkan/vk_cooperative_hmma_test.h"
@@ -1421,6 +1422,7 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
         shader_cache_v2 = nullptr;
         cache_v2.reset();
         pipeline_binaries.reset();
+        stage_store.reset();
     }
 
     namespace StutterTrace = VideoCommon::StutterTrace;
@@ -1787,6 +1789,183 @@ struct PrecompileCapture {
     std::string fragment_context;
 };
 thread_local PrecompileCapture* t_precompile{};
+/// EDEN_NX2_STAGE_STORE: what CreateGraphicsPipeline translated and emitted for a vertex + pixel
+/// pipeline (written by the precompile, compared in verify mode). Emission is not deferred then.
+thread_local StageStore::Capture* t_stage_capture{};
+
+/// Vertex B and pixel programs alone: the pipelines the stage store keeps
+[[nodiscard]] bool IsStorablePair(const GraphicsPipelineCacheKey& key) {
+    for (size_t index = 0; index < Maxwell::MaxShaderProgram; ++index) {
+        if ((key.unique_hashes[index] != 0) != (index == 1 || index == 5)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Stage store outcomes of this session, logged as they come (the first of each reason with its
+/// pipeline, then a summary every 128 lookups)
+struct StageStoreCounts {
+    enum Outcome : size_t { Hit, NotStored, ReadsDiffer, ReadsFailed, StateDiffers, SetLimit,
+                            Same, Differs, Count };
+    static constexpr std::array<const char*, Count> Names{
+        "hit", "not stored", "reads differ", "reads failed", "state differs",
+        "storage buffer set limit", "verified same", "verified different"};
+    std::array<std::atomic<u32>, Count> count{};
+    std::atomic<u32> lookups{};
+
+    void Add(Outcome outcome, u64 pipeline_hash, std::string_view detail = {}) {
+        const u32 n = ++count[outcome];
+        if (n <= 16) {
+            LOG_INFO(Render_Vulkan, "STAGE STORE {} pipeline={:016x}{}{}", Names[outcome],
+                     pipeline_hash, detail.empty() ? "" : " ", detail);
+        }
+        if (outcome == Same || outcome == Differs) {
+            return;
+        }
+        if (const u32 total = ++lookups; total % 128 == 0) {
+            std::string text;
+            for (size_t i = 0; i < Count; ++i) {
+                text += fmt::format(" {}={}", Names[i], count[i].load());
+            }
+            LOG_INFO(Render_Vulkan, "STAGE STORE after {} lookups:{}", total, text);
+        }
+    }
+};
+StageStoreCounts stage_store_counts;
+
+/// EDEN_NX2_STAGE_STORE=verify: whether the stages the store would have given are the ones this
+/// translation emitted
+void VerifyStoredStages(u64 pipeline_hash, const StageStore::Capture& capture,
+                        const std::array<std::vector<u32>, 2>& stored_spirv,
+                        const std::array<Shader::Info, 2>& stored_infos) {
+    if (!capture.emitted[0] || !capture.emitted[1]) {
+        return; // Not emitted here (no pipeline, or an exception)
+    }
+    std::string detail;
+    static constexpr std::array<const char*, 2> StageNames{"vertex", "pixel"};
+    for (size_t stage = 0; stage < 2; ++stage) {
+        if (capture.variant.spirv[stage] != stored_spirv[stage]) {
+            detail += fmt::format(" {} spirv {} vs {} words", StageNames[stage],
+                                  capture.variant.spirv[stage].size(),
+                                  stored_spirv[stage].size());
+        }
+        if (capture.variant.final_info[stage] != StageStore::EncodeInfo(stored_infos[stage])) {
+            detail += fmt::format(" {} info", StageNames[stage]);
+        }
+    }
+    stage_store_counts.Add(detail.empty() ? StageStoreCounts::Same : StageStoreCounts::Differs,
+                           pipeline_hash, detail);
+}
+
+/// The profile, field by field (its padding is not part of it): emission reads it
+[[nodiscard]] u64 ProfileHash(const Shader::Profile& profile) {
+    u64 hash = 0xcbf29ce484222325ULL;
+    const auto add = [&hash](u64 value) { hash = (hash ^ value) * 0x100000001b3ULL; };
+    add(profile.supported_spirv);
+    add(profile.unified_descriptor_binding);
+    add(profile.separate_texture_arrays);
+    add(profile.support_descriptor_aliasing);
+    add(profile.support_int8);
+    add(profile.support_uniform_and_storage_buffer_8bit);
+    add(profile.support_storage_buffer_8bit);
+    add(profile.support_int16);
+    add(profile.support_uniform_and_storage_buffer_16bit);
+    add(profile.support_storage_buffer_16bit);
+    add(profile.support_int64);
+    add(profile.support_vertex_instance_id);
+    add(profile.support_float_controls);
+    add(profile.support_separate_denorm_behavior);
+    add(profile.support_separate_rounding_mode);
+    add(profile.support_fp16_denorm_preserve);
+    add(profile.support_fp16_rounding_rte);
+    add(profile.fp16_float_controls_shared_with_fp64);
+    add(profile.fp16_float_controls_independent_of_fp32);
+    add(profile.support_fp64_rounding_rte);
+    add(profile.support_fp64_denorm_preserve);
+    add(profile.support_fp32_denorm_preserve);
+    add(profile.support_fp16_denorm_flush);
+    add(profile.support_fp32_denorm_flush);
+    add(profile.support_fp16_signed_zero_nan_preserve);
+    add(profile.support_fp32_signed_zero_nan_preserve);
+    add(profile.support_fp64_signed_zero_nan_preserve);
+    add(profile.support_explicit_workgroup_layout);
+    add(profile.support_workgroup_layout_8bit_access);
+    add(profile.support_workgroup_layout_16bit_access);
+    add(profile.support_shader_quad_control);
+    add(profile.support_maximal_reconvergence);
+    add(profile.support_quad_shuffles);
+    add(profile.support_vote);
+    add(profile.support_shuffle_relative);
+    add(profile.supported_subgroup_stages);
+    add(profile.support_viewport_index_layer_non_geometry);
+    add(profile.support_viewport_mask);
+    add(profile.support_typeless_image_loads);
+    add(profile.support_demote_to_helper_invocation);
+    add(profile.support_int64_atomics);
+    add(profile.support_shared_int64_atomics);
+    add(profile.support_derivative_control);
+    add(profile.support_geometry_shader_passthrough);
+    add(profile.support_native_ndc);
+    add(profile.support_gl_nv_gpu_shader_5);
+    add(profile.support_gl_amd_gpu_shader_half_float);
+    add(profile.support_gl_texture_shadow_lod);
+    add(profile.support_gl_warp_intrinsics);
+    add(profile.support_gl_variable_aoffi);
+    add(profile.support_gl_sparse_textures);
+    add(profile.support_gl_derivative_control);
+    add(profile.support_scaled_attributes);
+    add(profile.support_multi_viewport);
+    add(profile.support_geometry_streams);
+    add(profile.support_sampled_image_array_nonuniform_indexing);
+    add(profile.support_storage_image_array_nonuniform_indexing);
+    add(profile.support_uniform_texel_buffer_array_nonuniform_indexing);
+    add(profile.support_storage_texel_buffer_array_nonuniform_indexing);
+    add(profile.select_global_memory_buffer);
+    add(profile.route_single_candidates);
+    add(profile.warp_size_potentially_larger_than_guest);
+    add(profile.lower_left_origin_mode);
+    add(profile.need_declared_frag_colors);
+    add(profile.need_fastmath_off);
+    add(profile.need_gather_subpixel_offset);
+    add(profile.has_broken_spirv_clamp);
+    add(profile.has_broken_spirv_position_input);
+    add(profile.has_broken_unsigned_image_offsets);
+    add(profile.has_broken_signed_operations);
+    add(profile.has_broken_fp16_float_controls);
+    add(profile.max_compute_shared_memory_size);
+    add(profile.has_broken_fp32_denorm_flush);
+    add(profile.has_broken_demote_in_pipeline_libraries);
+    add(profile.has_gl_component_indexing_bug);
+    add(profile.has_gl_precise_bug);
+    add(profile.has_gl_cbuf_ftou_bug);
+    add(profile.has_gl_bool_ref_bug);
+    add(profile.ignore_nan_fp_comparisons);
+    add(profile.has_broken_spirv_subgroup_mask_vector_extract_dynamic);
+    add(profile.has_broken_spirv_subgroup_shuffle);
+    add(profile.has_broken_spirv_fragment_shuffle);
+    add(profile.support_cooperative_hmma);
+    add(profile.support_cooperative_hmma_16x16x16);
+    add(profile.support_cooperative_hmma_8x8x8);
+    add(profile.software_hmma_through_shared_memory);
+    add(profile.max_subgroup_size);
+    add(profile.gl_max_compute_smem_size);
+    add(profile.has_broken_robust);
+    add(profile.has_broken_global_memory_search_call);
+    add(profile.has_broken_mesh_user_sgprs);
+    add(profile.min_ssbo_alignment);
+    add(profile.max_user_clip_distances);
+    return hash;
+}
+
+/// What a stage store must have been made with to serve this process: this build's emission
+/// (sources of the recompiler), the driver and device the profile came from. The game's code
+/// needs no stamp: entries are found by the programs' unique hashes.
+std::string StageStoreStamp(u32 driver_version, u32 device_id, u64 profile_hash) {
+    return fmt::format("stage-store v1\nemission={:016x}\ndriver={:08x}\ndevice={:08x}\ncache={}\nprofile={:016x}\n",
+                       VideoCommon::ShaderWarm::EmissionStamp(), driver_version, device_id,
+                       CACHE_VERSION, profile_hash);
+}
 
 /// The fragment stage's inputs from outside its own program, as emitted: the binding numbers
 /// the earlier stages used up, the generic input components the previous stage writes and this
@@ -3920,6 +4099,20 @@ void PipelineCache::GraphicsPrecompile(
         LOG_INFO(Render_Vulkan, "GRAPHICS PRECOMPILE DRIVER CACHE before:{}",
                  DriverCacheFiles::Text(DriverCacheFiles::Scan()));
     }
+    // EDEN_NX2_STAGE_STORE=write: every vertex + pixel unit's reads, programs and emitted
+    // variants, for draws of pipelines no record has (PipelineCache::CreateStoredGraphicsPipeline)
+    std::unique_ptr<StageStore::Store> stage_writer;
+    if (StageStore::GetMode() == StageStore::Mode::Write) {
+        stage_writer = std::make_unique<StageStore::Store>();
+        if (!stage_writer->OpenForWrite(
+                dir / "graphics-stages.bin",
+                StageStoreStamp(device.GetDriverVersion(), device.GetDeviceID(),
+                                ProfileHash(profile)))) {
+            LOG_WARNING(Render_Vulkan, "STAGE STORE: {} can't be written",
+                        Common::FS::PathToUTF8String(dir / "graphics-stages.bin"));
+            stage_writer.reset();
+        }
+    }
     for (size_t phase = 0; phase < phases.size() && !stop.stop_requested(); ++phase) {
         const PrecompileClassSet& phase_classes = phases[phase];
         // "<classes>@<MiB>" (padding): stop the phase once the driver cache grew by that much
@@ -4038,6 +4231,20 @@ void PipelineCache::GraphicsPrecompile(
                     for (auto& env : envs) {
                         env_ptrs.push_back(&env);
                     }
+                    // Stage store: the programs answer through recorders, which keep the reads
+                    const bool store_unit = stage_writer && phase == 0 && IsStorablePair(key);
+                    std::vector<std::unique_ptr<StageStore::RecordingEnvironment>> recorders;
+                    StageStore::Entry store_entry;
+                    if (store_unit) {
+                        env_ptrs.clear();
+                        for (auto& env : envs) {
+                            env_ptrs.push_back(
+                                recorders
+                                    .emplace_back(
+                                        std::make_unique<StageStore::RecordingEnvironment>(env))
+                                    .get());
+                        }
+                    }
                     const bool has_vertex = !unit.mesh;
                     for (u32 variant = 0; variant < 5; ++variant) {
                         const bool compile = compile_variants.contains(variant);
@@ -4057,16 +4264,32 @@ void PipelineCache::GraphicsPrecompile(
                         capture.convert_depth = variant == 4;
                         std::unique_ptr<GraphicsPipeline> pipeline;
                         std::string translate_error;
+                        StageStore::Capture stage_capture;
                         try {
                             ShaderPools pools;
                             t_precompile = &capture;
+                            t_stage_capture = store_unit ? &stage_capture : nullptr;
                             SCOPE_EXIT {
                                 t_precompile = nullptr;
+                                t_stage_capture = nullptr;
                             };
                             pipeline = CreateGraphicsPipeline(pools, key, MakeSpan(env_ptrs),
                                                               nullptr, false);
                         } catch (const std::exception& e) {
                             translate_error = e.what();
+                        }
+                        if (pipeline && stage_capture.has_skeletons &&
+                            stage_capture.emitted[0] && stage_capture.emitted[1]) {
+                            if (store_entry.variants.empty()) {
+                                store_entry.skeletons = std::move(stage_capture.skeletons);
+                            }
+                            const bool known = std::ranges::any_of(
+                                store_entry.variants, [&](const StageStore::Variant& v) {
+                                    return v.runtime_info == stage_capture.variant.runtime_info;
+                                });
+                            if (!known) {
+                                store_entry.variants.push_back(std::move(stage_capture.variant));
+                            }
                         }
                         ++local.translations;
                         if (!pipeline) {
@@ -4205,6 +4428,13 @@ void PipelineCache::GraphicsPrecompile(
                                      fragment_new ? capture.fragment_context : std::string{"-"});
                         }
                     }
+                    if (store_unit && !store_entry.variants.empty()) {
+                        store_entry.vertex = key.unique_hashes[1];
+                        store_entry.pixel = key.unique_hashes[5];
+                        store_entry.reads[0] = recorders[0]->Log();
+                        store_entry.reads[1] = recorders[1]->Log();
+                        stage_writer->Append(store_entry);
+                    }
                     const size_t finished = ++done;
                     if (finished % 2000 == 0) {
                         LOG_INFO(Render_Vulkan,
@@ -4236,6 +4466,10 @@ void PipelineCache::GraphicsPrecompile(
             });
         }
         threads.clear(); // joins
+        if (stage_writer && phase == 0) {
+            // Every unit was translated in the first phase
+            stage_writer->Finish();
+        }
         if (phases_env != nullptr) {
             LOG_INFO(Render_Vulkan,
                      "GRAPHICS PRECOMPILE PHASE {} classes={} cap_mib={}{} builds={} "
@@ -4928,6 +5162,21 @@ void PipelineCache::LoadPipelinesV2(u64 title_id,
     using CacheV2::RecordKind;
     using VideoCommon::ShaderJobPriority;
     auto& jobs = *shader_jobs;
+    if (const StageStore::Mode mode = StageStore::GetMode();
+        mode == StageStore::Mode::Use || mode == StageStore::Mode::Verify) {
+        auto store = std::make_unique<StageStore::Store>();
+        const auto path = PrecompileDir(title_id) / "graphics-stages.bin";
+        const std::string stamp = StageStoreStamp(device.GetDriverVersion(),
+                                                  device.GetDeviceID(), ProfileHash(profile));
+        if (store->OpenForRead(path, stamp)) {
+            LOG_INFO(Render_Vulkan, "STAGE STORE {}: {} vertex + pixel pipelines",
+                     mode == StageStore::Mode::Use ? "use" : "verify", store->Size());
+            stage_store = std::move(store);
+        } else {
+            LOG_WARNING(Render_Vulkan, "STAGE STORE: no usable {}",
+                        Common::FS::PathToUTF8String(path));
+        }
+    }
     // EDEN_NX2_NO_V2_PREBUILD: no cached pipeline is built at boot or in the background, and no
     // compute precache runs (the precompile measurement's clean driver).
     if (std::getenv("EDEN_NX2_NO_V2_PREBUILD") != nullptr) {
@@ -6478,6 +6727,106 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::RebuildGraphicsPipeline(KeptGra
     return pipeline;
 }
 
+std::unique_ptr<GraphicsPipeline> PipelineCache::CreateStoredGraphicsPipeline(
+    std::span<Shader::Environment* const> envs, bool build, bool& hit,
+    std::array<std::vector<u32>, 2>* stages, std::array<Shader::Info, 2>* stage_infos) {
+    hit = false;
+    const GraphicsPipelineCacheKey& key = graphics_key;
+    const u64 hash = key.Hash();
+    std::optional<StageStore::Entry> entry =
+        stage_store->Find(key.unique_hashes[1], key.unique_hashes[5]);
+    if (!entry) {
+        stage_store_counts.Add(StageStoreCounts::NotStored, hash);
+        return nullptr;
+    }
+    // The live environments answer every read the precompile's translation made; the answers
+    // stay in them for this pipeline's record
+    try {
+        for (size_t stage = 0; stage < 2; ++stage) {
+            if (!entry->reads[stage].Replay(*envs[stage])) {
+                stage_store_counts.Add(StageStoreCounts::ReadsDiffer, hash,
+                                       stage == 0 ? "vertex" : "pixel");
+                return nullptr;
+            }
+        }
+    } catch (const std::exception& e) {
+        stage_store_counts.Add(StageStoreCounts::ReadsFailed, hash, e.what());
+        return nullptr;
+    }
+    std::array<Shader::IR::Program, Maxwell::MaxShaderProgram> programs;
+    entry->skeletons[0].FillProgram(programs[1]);
+    entry->skeletons[1].FillProgram(programs[5]);
+    if (const u32 set_limit = host_info.max_descriptor_set_storage_buffers; set_limit != 0) {
+        const size_t storage_buffers =
+            Shader::NumDescriptors(programs[1].info.storage_buffers_descriptors) +
+            Shader::NumDescriptors(programs[5].info.storage_buffers_descriptors);
+        if (!FitsStorageBufferSetLimit(storage_buffers, 0, set_limit)) {
+            stage_store_counts.Add(StageStoreCounts::SetLimit, hash);
+            return nullptr;
+        }
+    }
+    // This state's runtime info, made as CreateGraphicsPipeline makes it: the vertex stage's from
+    // the programs as translated, the pixel stage's after the vertex stage was emitted
+    const std::vector<u8> vertex_runtime =
+        StageStore::EncodeRuntimeInfo(MakeRuntimeInfo(programs, key, programs[1], nullptr, device));
+    const StageStore::Variant* match = nullptr;
+    Shader::Info vertex_info;
+    Shader::Info pixel_info;
+    try {
+        for (const StageStore::Variant& variant : entry->variants) {
+            if (variant.runtime_info[0] != vertex_runtime) {
+                continue;
+            }
+            programs[1].info = StageStore::DecodeInfo(variant.final_info[0]);
+            const std::vector<u8> pixel_runtime = StageStore::EncodeRuntimeInfo(
+                MakeRuntimeInfo(programs, key, programs[5], &programs[1], device));
+            if (variant.runtime_info[1] != pixel_runtime) {
+                continue;
+            }
+            vertex_info = std::move(programs[1].info);
+            pixel_info = StageStore::DecodeInfo(variant.final_info[1]);
+            match = &variant;
+            break;
+        }
+    } catch (const std::exception& e) {
+        stage_store_counts.Add(StageStoreCounts::ReadsFailed, hash, e.what());
+        return nullptr;
+    }
+    if (match == nullptr) {
+        stage_store_counts.Add(StageStoreCounts::StateDiffers, hash,
+                               fmt::format("{} variants", entry->variants.size()));
+        return nullptr;
+    }
+    hit = true;
+    stage_store_counts.Add(StageStoreCounts::Hit, hash);
+    if (!build) {
+        if (stages != nullptr) {
+            *stages = match->spirv;
+        }
+        if (stage_infos != nullptr) {
+            *stage_infos = {std::move(vertex_info), std::move(pixel_info)};
+        }
+        return nullptr;
+    }
+    std::array<const Shader::Info*, Maxwell::MaxShaderStage> infos{};
+    infos[0] = &vertex_info;
+    infos[4] = &pixel_info;
+    std::array<std::vector<u32>, Maxwell::MaxShaderStage> stage_spirv;
+    stage_spirv[0] = match->spirv[0];
+    stage_spirv[4] = match->spirv[1];
+    VideoCommon::EvictedPointerSlots::Slots mapped_pointers;
+    mapped_pointers[1] = envs[0]->MappedStoragePointerKeys();
+    mapped_pointers[5] = envs[1]->MappedStoragePointerKeys();
+    auto pipeline = std::make_unique<GraphicsPipeline>(
+        scheduler, buffer_cache, texture_cache, vulkan_pipeline_cache, pipeline_binaries.get(),
+        &shader_notify, device, descriptor_pool, guest_descriptor_queue, descriptor_buffer_ring,
+        BuildQueue(true, 0), fragment_library_workers.get(), nullptr, render_pass_cache, key,
+        std::move(stage_spirv), infos,
+        std::function<std::array<std::vector<u32>, Maxwell::MaxShaderStage>()>{}, std::nullopt);
+    pipeline->SetMappedPointers(std::move(mapped_pointers));
+    return pipeline;
+}
+
 std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
     ShaderPools& pools, const GraphicsPipelineCacheKey& key,
     std::span<Shader::Environment* const> envs, PipelineStatistics* statistics,
@@ -6863,9 +7212,22 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
                 storage_buffers + auxiliary_buffers, auxiliary_buffers, set_limit);
         }
     }
+    // Stage store capture: a vertex + pixel pipeline as translated, before emission
+    StageStore::Capture* const stage_capture =
+        t_stage_capture != nullptr && t_predict == nullptr && layer_source_program == nullptr &&
+                !mesh_emulation && IsStorablePair(key) &&
+                programs[1].stage == Shader::Stage::VertexB &&
+                programs[5].stage == Shader::Stage::Fragment
+            ? t_stage_capture
+            : nullptr;
+    if (stage_capture != nullptr) {
+        stage_capture->has_skeletons = true;
+        stage_capture->skeletons[0] = StageStore::Skeleton::Of(programs[1]);
+        stage_capture->skeletons[1] = StageStore::Skeleton::Of(programs[5]);
+    }
     u64 deferred_ir_bytes = 0;
     std::unique_ptr<QueuedIrBudget::Reservation> ir_reservation;
-    if (emit_pools) {
+    if (emit_pools && stage_capture == nullptr) {
         deferred_ir_bytes = IrBytes(programs);
         ir_reservation = queued_ir.TryReserve(deferred_ir_bytes);
     }
@@ -6957,6 +7319,10 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
                 }
             }
         }
+        if (stage_capture != nullptr) {
+            stage_capture->variant.runtime_info[index == 1 ? 0 : 1] =
+                StageStore::EncodeRuntimeInfo(runtime_info);
+        }
         ConvertLegacyToGeneric(program, runtime_info);
         if (t_precompile != nullptr && program.stage == Shader::Stage::Fragment &&
             PreRasterLog::Enabled()) {
@@ -7005,6 +7371,12 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
             }
             if (t_precompile != nullptr) {
                 t_precompile->spirv[index] = SpirvHash(stage_spirv[stage_index]);
+            }
+            if (stage_capture != nullptr) {
+                const size_t slot = index == 1 ? 0 : 1;
+                stage_capture->variant.final_info[slot] = StageStore::EncodeInfo(program.info);
+                stage_capture->variant.spirv[slot] = stage_spirv[stage_index];
+                stage_capture->emitted[slot] = true;
             }
         }
         previous_stage = &program;
@@ -7351,16 +7723,46 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
         }
     }
 
-    // Native programs emit their SPIR-V in the pipeline's job instead of here
-    std::shared_ptr<ShaderPools> emit_pools;
-    if (maxwell3d->GetNativeMacroEngine().native_turing) {
-        emit_pools = TakeSparePools();
-    } else {
-        main_pools.ReleaseContents();
+    // EDEN_NX2_STAGE_STORE=use: the precompile's stages when they fit; verify: translated as
+    // before and compared with what the store would have given
+    const StageStore::Mode store_mode = stage_store ? StageStore::GetMode() : StageStore::Mode::Off;
+    const bool store_pair = store_mode != StageStore::Mode::Off && IsStorablePair(graphics_key) &&
+                            t_dropped_unmapped_pointer_word == nullptr;
+    std::unique_ptr<GraphicsPipeline> pipeline;
+    bool stored_hit = false;
+    std::array<std::vector<u32>, 2> stored_spirv;
+    std::array<Shader::Info, 2> stored_infos;
+    if (store_pair) {
+        const bool use = store_mode == StageStore::Mode::Use;
+        pipeline = CreateStoredGraphicsPipeline(environments.Span(), use, stored_hit,
+                                                use ? nullptr : &stored_spirv,
+                                                use ? nullptr : &stored_infos);
+        if (pipeline) {
+            parallel.reset();
+        }
     }
-    ShaderPools& pools = emit_pools ? *emit_pools : main_pools;
-    auto pipeline{CreateGraphicsPipeline(pools, graphics_key, environments.Span(), nullptr, true,
-                                         std::move(emit_pools), parallel ? &*parallel : nullptr)};
+    StageStore::Capture verify_capture;
+    if (!pipeline) {
+        // Native programs emit their SPIR-V in the pipeline's job instead of here
+        std::shared_ptr<ShaderPools> emit_pools;
+        if (maxwell3d->GetNativeMacroEngine().native_turing) {
+            emit_pools = TakeSparePools();
+        } else {
+            main_pools.ReleaseContents();
+        }
+        ShaderPools& pools = emit_pools ? *emit_pools : main_pools;
+        t_stage_capture = store_pair && stored_hit && store_mode == StageStore::Mode::Verify
+                              ? &verify_capture
+                              : nullptr;
+        SCOPE_EXIT {
+            t_stage_capture = nullptr;
+        };
+        pipeline = CreateGraphicsPipeline(pools, graphics_key, environments.Span(), nullptr, true,
+                                          std::move(emit_pools), parallel ? &*parallel : nullptr);
+    }
+    if (store_pair && stored_hit && store_mode == StageStore::Mode::Verify) {
+        VerifyStoredStages(graphics_key.Hash(), verify_capture, stored_spirv, stored_infos);
+    }
     if (!pipeline || pipeline_cache_filename.empty()) {
         return pipeline;
     }

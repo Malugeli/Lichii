@@ -140,6 +140,10 @@ struct hash<Vulkan::ComputePipelineLookupKey> {
 
 } // namespace std
 
+namespace Vulkan::StageStore {
+class Store;
+} // namespace Vulkan::StageStore
+
 namespace Vulkan {
 
 /// The pipeline translated for this layout, else one that serves every layout.
@@ -296,6 +300,14 @@ private:
 
     /// Builds the current key's pipeline again from what an evicted one kept, without translating
     std::unique_ptr<GraphicsPipeline> RebuildGraphicsPipeline(KeptGraphicsStages kept);
+
+    /// EDEN_NX2_STAGE_STORE=use|verify: the current key's pipeline from the precompile's stored
+    /// stages (StageStore), without translating, when its programs read what they read there and
+    /// its state gives the same runtime info; nullptr otherwise. `build` false: only whether it
+    /// would, with the stages in `stages` and `infos` (verify).
+    std::unique_ptr<GraphicsPipeline> CreateStoredGraphicsPipeline(
+        std::span<Shader::Environment* const> envs, bool build, bool& hit,
+        std::array<std::vector<u32>, 2>* stages, std::array<Shader::Info, 2>* infos);
 
     /// Logs a kept pointer slot (an index of keep_pointers) that this translation would otherwise
     /// have classified as no pointer: null, unmapped, or out of range right now.
@@ -514,6 +526,8 @@ private:
     std::unique_ptr<VideoCommon::ShaderCacheV2::Cache> cache_v2;
     /// Its driver layer, where the device has VK_KHR_pipeline_binary
     std::unique_ptr<PipelineBinaries> pipeline_binaries;
+    /// EDEN_NX2_STAGE_STORE: the precompile's translated stages (written or read)
+    std::unique_ptr<StageStore::Store> stage_store;
     u64 used_session_key{};
     u64 used_session_time{};
 
