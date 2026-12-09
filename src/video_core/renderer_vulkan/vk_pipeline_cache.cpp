@@ -4694,6 +4694,143 @@ void PipelineCache::SaveMeasurementPipelineCache(const vk::PipelineCache& cache,
                  .count());
 }
 
+void PipelineCache::PrecompileRecordPipelines(
+    u64 title_id, std::span<const VideoCommon::ShaderCacheV2::LogRecord* const> plan,
+    std::stop_token stop) {
+    namespace CacheV2 = VideoCommon::ShaderCacheV2;
+    if (pipeline_binaries == nullptr) {
+        LOG_INFO(Render_Vulkan, "PRECOMPILE RECORDS skipped: no VK_KHR_pipeline_binary store");
+        return;
+    }
+    const auto begin = std::chrono::steady_clock::now();
+    const auto dir = PrecompileDir(title_id);
+    const auto stamp_path = dir / "graphics-records.done";
+    const auto keys_path = dir / "graphics-records.keys";
+    const std::string stamp = fmt::format(
+        "graphics-records v1\nemission={:016x}\ndriver={:08x}\ndevice={:08x}\ncache={}\n"
+        "profile={:016x}\n",
+        VideoCommon::ShaderWarm::EmissionStamp(), device.GetDriverVersion(), device.GetDeviceID(),
+        CACHE_VERSION, ProfileHash(profile));
+    std::unordered_set<u64> done;
+    if (ReadTextFile(stamp_path) == stamp) {
+        std::ifstream file(keys_path, std::ios::binary);
+        u64 key;
+        while (file.read(reinterpret_cast<char*>(&key), sizeof(key))) {
+            done.insert(key);
+        }
+    }
+    struct Job {
+        GraphicsPipelineCacheKey key;
+        const CacheV2::LogRecord* record;
+    };
+    std::vector<Job> jobs;
+    std::unordered_set<u64> seen;
+    size_t already{};
+    for (const CacheV2::LogRecord* const record : plan) {
+        if (record->kind != CacheV2::RecordKind::Graphics) {
+            continue;
+        }
+        const auto key = PipelineRecordKey<GraphicsPipelineCacheKey>(record->payload);
+        if (!key || !KeyFitsDevice(*key) || !seen.insert(key->Hash()).second) {
+            continue;
+        }
+        if (done.contains(GraphicsRecordKey(*key))) {
+            ++already;
+            continue;
+        }
+        jobs.push_back({*key, record});
+    }
+    LOG_INFO(Render_Vulkan, "PRECOMPILE RECORDS start: {} recorded pipelines, {} built before",
+             jobs.size(), already);
+    if (jobs.empty()) {
+        return;
+    }
+    const CacheV2::DriverBlobCounts before = pipeline_binaries->Counts();
+    std::atomic<size_t> next{};
+    std::atomic<size_t> compiled{};
+    std::atomic<size_t> from_stored{};
+    std::atomic<size_t> rejected{};
+    std::atomic<size_t> failed{};
+    std::mutex built_mutex;
+    std::vector<u64> built;
+    const size_t thread_count = std::min<size_t>(
+        std::clamp<size_t>(std::thread::hardware_concurrency(), 3, 64) - 2, jobs.size());
+    {
+        std::vector<std::jthread> threads;
+        for (size_t t = 0; t < thread_count; ++t) {
+            threads.emplace_back([&] {
+                for (size_t item = next++; item < jobs.size() && !stop.stop_requested();
+                     item = next++) {
+                    const Job& job = jobs[item];
+                    std::unique_ptr<GraphicsPipeline> pipeline;
+                    try {
+                        std::vector<FileEnvironment> envs;
+                        ReadGraphicsEnvs(job.record->payload, envs);
+                        boost::container::static_vector<Shader::Environment*,
+                                                        Maxwell::MaxShaderProgram>
+                            env_ptrs;
+                        for (auto& env : envs) {
+                            env_ptrs.push_back(&env);
+                        }
+                        ShaderPools pools;
+                        pipeline = CreateGraphicsPipeline(pools, job.key, MakeSpan(env_ptrs),
+                                                          nullptr, false);
+                    } catch (const std::exception&) {
+                    }
+                    if (!pipeline) {
+                        ++failed;
+                        continue;
+                    }
+                    // The session's own whole-pipeline build, through the binary store
+                    PrecompileBuild::Override o;
+                    o.mode = PrecompileBuild::Mode::Binary;
+                    PrecompileBuild::t_override = &o;
+                    try {
+                        pipeline->Build();
+                    } catch (const std::exception&) {
+                    }
+                    PrecompileBuild::t_override = nullptr;
+                    pipeline.reset();
+                    if (!o.ran || o.ms < 0.0) {
+                        ++failed;
+                        continue;
+                    }
+                    (o.binary_result == 1   ? from_stored
+                     : o.binary_result == 2 ? rejected
+                                            : compiled)++;
+                    std::scoped_lock lock{built_mutex};
+                    built.push_back(GraphicsRecordKey(job.key));
+                }
+            });
+        }
+    }
+    // Listed for the next boot; a rejected one was compiled again and stored
+    {
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        const bool fresh = ReadTextFile(stamp_path) != stamp;
+        std::ofstream keys(keys_path, std::ios::binary | (fresh ? std::ios::trunc : std::ios::app));
+        keys.write(reinterpret_cast<const char*>(built.data()),
+                   static_cast<std::streamsize>(built.size() * sizeof(u64)));
+        if (fresh && keys) {
+            std::ofstream marker(stamp_path, std::ios::binary | std::ios::trunc);
+            marker << stamp;
+        }
+    }
+    const CacheV2::DriverBlobCounts after = pipeline_binaries->Counts();
+    const u64 written = after.written - before.written;
+    const u64 written_bytes = after.written_bytes - before.written_bytes;
+    LOG_INFO(Render_Vulkan,
+             "PRECOMPILE RECORDS done: {} pipelines built ({} compiled, {} from stored binaries, "
+             "{} stored ones rejected and compiled), {} failed | {} binaries stored, {} bytes, {} "
+             "bytes per pipeline | {:.1f} s on {} threads",
+             built.size(), compiled.load(), from_stored.load(), rejected.load(), failed.load(),
+             written, written_bytes, written != 0 ? written_bytes / written : 0,
+             std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count(),
+             thread_count);
+    pipeline_binaries->LogCounts("after the recorded pipelines");
+}
+
 void PipelineCache::MeasureRecordedBuilds(
     std::span<const VideoCommon::ShaderCacheV2::LogRecord* const> plan, std::stop_token stop) {
     namespace CacheV2 = VideoCommon::ShaderCacheV2;
@@ -5468,6 +5605,12 @@ void PipelineCache::LoadPipelinesV2(u64 title_id,
     }
     if (std::getenv("EDEN_NX2_GRAPHICS_PRECOMPILE") != nullptr && !stop_loading.stop_requested()) {
         GraphicsPrecompile(title_id, precompile_plan, stop_loading);
+        // EDEN_NX2_PRECOMPILE_RECORDS=0 leaves the recorded pipelines to the boot and the game
+        if (const char* const records = std::getenv("EDEN_NX2_PRECOMPILE_RECORDS");
+            (records == nullptr || std::string_view{records} != "0") &&
+            !stop_loading.stop_requested()) {
+            PrecompileRecordPipelines(title_id, precompile_plan, stop_loading);
+        }
     }
     // EDEN_NX2_COMPUTE_PRECOMPILE: the game files' compute programs, compiled by the driver
     // before the game starts (and before EDEN_NX2_PRECOMPILE_HOLD).

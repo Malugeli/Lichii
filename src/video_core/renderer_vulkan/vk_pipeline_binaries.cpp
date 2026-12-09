@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <cstdlib>
 #include <optional>
 #include <span>
 #include <vector>
@@ -40,6 +41,16 @@ ShaderCacheV2::DriverBlobOptions BlobOptions(const Device& device) {
         options.target_bytes = options.max_bytes / 8 * 7;
         options.session_cap_bytes = u64{4} << 30;
         options.ceiling_bytes = options.session_cap_bytes;
+    }
+    // EDEN_NX2_DRIVER_BLOBS_MIB=<n>: the file may hold this much before closing compacts it, and
+    // no session stores past it (whole precompiled pipeline sets; 5-10 GB were allowed)
+    if (const char* const mib = std::getenv("EDEN_NX2_DRIVER_BLOBS_MIB")) {
+        if (const u64 bytes = std::strtoull(mib, nullptr, 10) << 20; bytes != 0) {
+            options.max_bytes = bytes;
+            options.target_bytes = bytes / 8 * 7;
+            options.session_cap_bytes = bytes;
+            options.ceiling_bytes = bytes;
+        }
     }
     return options;
 }

@@ -404,6 +404,15 @@ private:
     void MeasureRecordedBuilds(std::span<const VideoCommon::ShaderCacheV2::LogRecord* const> plan,
                                std::stop_token stop);
 
+    /// The graphics precompile's recorded pipelines (EDEN_NX2_PRECOMPILE_RECORDS, on with it): every
+    /// graphics record of the plan, this log's and the imported ones (EDEN_NX2_IMPORT_RECORDS),
+    /// built whole by the driver and kept through VK_KHR_pipeline_binary (PipelineBinaries), which
+    /// the driver's own cache can't evict. Keys built for this build, driver and profile are listed
+    /// beside the precompile marker and not built again.
+    void PrecompileRecordPipelines(u64 title_id,
+                                   std::span<const VideoCommon::ShaderCacheV2::LogRecord* const> plan,
+                                   std::stop_token stop);
+
     /// EDEN_NX2_PRECOMPILE_APP_CACHE_OUT / EDEN_NX2_PRECOMPILE_MEASURE_CACHE_IN/_OUT: a
     /// VkPipelineCache made from the driver data in `path` (empty when null), and its data saved.
     vk::PipelineCache MeasurementPipelineCache(const char* path);
