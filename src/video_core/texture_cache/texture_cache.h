@@ -5207,7 +5207,10 @@ void TextureCache<P>::UploadImageContents(Image& image, StagingBuffer& staging) 
         }
         return;
     }
-    PrefaultGuestMemory(*gpu_memory, gpu_addr, image.guest_size_bytes);
+    {
+        const VideoCommon::Nx2Profile::Scope read_scope{VideoCommon::Nx2Profile::Zone::TextureRead};
+        PrefaultGuestMemory(*gpu_memory, gpu_addr, image.guest_size_bytes);
+    }
     const auto read_begin = tc_trace ? TraceClock::now() : TraceClock::time_point{};
     if (tc_trace) {
         upload_trace.prefault_ms =
@@ -5231,11 +5234,13 @@ void TextureCache<P>::UploadImageContents(Image& image, StagingBuffer& staging) 
     if (const u8* direct = gpu_memory->GetSpan(gpu_addr, image.guest_size_bytes)) {
         swizzle_data = {direct, image.guest_size_bytes};
     } else {
+        const VideoCommon::Nx2Profile::Scope read_scope{VideoCommon::Nx2Profile::Zone::TextureRead};
         swizzle_data_buffer.resize_destructive(image.guest_size_bytes);
         ReadBlockParallel(*gpu_memory, gpu_addr, swizzle_data_buffer.data(),
                           image.guest_size_bytes);
         swizzle_data = {swizzle_data_buffer.data(), swizzle_data_buffer.size()};
     }
+    const VideoCommon::Nx2Profile::Scope untile_scope{VideoCommon::Nx2Profile::Zone::TextureUntile};
     const auto untile_begin = tc_trace ? TraceClock::now() : TraceClock::time_point{};
     const auto trace_untile = [&] {
         if (tc_trace) {
@@ -5971,7 +5976,11 @@ ImageId TextureCache<P>::JoinImages(const ImageInfo& info, GPUVAddr gpu_addr, DA
             }
         }
     }
-    const ImageId new_image_id = slot_images.insert(runtime, new_info, gpu_addr, cpu_addr);
+    const ImageId new_image_id = [&] {
+        const VideoCommon::Nx2Profile::Scope object_scope{
+            VideoCommon::Nx2Profile::Zone::ImageObject};
+        return slot_images.insert(runtime, new_info, gpu_addr, cpu_addr);
+    }();
     slot_images[new_image_id].load_tick = modification_tick;
     if constexpr (requires(const Image& image) { image.OutOfMemory(); }) {
         if (slot_images[new_image_id].OutOfMemory()) {
@@ -6830,7 +6839,11 @@ ImageViewId TextureCache<P>::FindOrEmplaceImageView(ImageId image_id, const Imag
                  info.range.base.level, info.range.extent.levels, info.range.base.layer,
                  info.range.extent.layers);
     }
-    const ImageViewId image_view_id = slot_image_views.insert(runtime, info, image_id, image, slot_images);
+    const ImageViewId image_view_id = [&] {
+        const VideoCommon::Nx2Profile::Scope view_scope{
+            VideoCommon::Nx2Profile::Zone::ImageViewMake};
+        return slot_image_views.insert(runtime, info, image_id, image, slot_images);
+    }();
     image.InsertView(info, image_view_id);
     return image_view_id;
 }

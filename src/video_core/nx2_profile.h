@@ -73,6 +73,11 @@ enum class Zone : u32 {
     Present,              ///< Swapchain frame acquire and present
     WorkerIdle,           ///< VulkanWorker waiting for work
     WorkerExecute,        ///< VulkanWorker executing a chunk (its submits and GPU waits apart)
+    // Parts of a texture cache image's creation and first upload
+    ImageObject,          ///< The host image made (VkImage, its memory and binding)
+    ImageViewMake,        ///< A host image view made
+    TextureRead,          ///< An upload's guest memory prefaulted and read
+    TextureUntile,        ///< An upload's untiling (and conversion) into its staging buffer
     PresentWait,          ///< Present waits for the Vulkan worker or a free presentation frame
     QueueSubmit,          ///< vkQueueSubmit
     ComputeStorage,       ///< A dispatch reads and sizes its storage buffer bindings
@@ -92,7 +97,8 @@ inline constexpr std::array<const char*, static_cast<size_t>(Zone::Count)> zone_
     "fence skipped", "method", "split drain", "split wait",
     "writer wait", "list submit wait", "list GPU wait", "graphics pipeline miss",
     "compute pipeline miss", "pipeline wait", "shader capture", "texture cache", "GPU wait",
-    "present", "worker idle", "worker execute",
+    "present", "worker idle", "worker execute", "image object", "image view make",
+    "texture read", "texture untile",
     "present wait", "queue submit", "compute storage", "compute images", "compute buffers",
     "compute downloads",
 };
@@ -122,6 +128,10 @@ inline constexpr auto stutter_categories = [] {
     set(Zone::RenderTargets, Category::TextureCache);
     set(Zone::TextureUpload, Category::TextureCache);
     set(Zone::TextureCache, Category::TextureCache);
+    set(Zone::ImageObject, Category::TextureCache);
+    set(Zone::ImageViewMake, Category::TextureCache);
+    set(Zone::TextureRead, Category::TextureCache);
+    set(Zone::TextureUntile, Category::TextureCache);
     set(Zone::TextureBuffers, Category::BufferCache);
     set(Zone::UpdateBuffers, Category::BufferCache);
     set(Zone::BindStageBuffers, Category::BufferCache);
