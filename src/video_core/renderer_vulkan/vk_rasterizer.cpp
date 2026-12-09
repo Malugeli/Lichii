@@ -763,10 +763,16 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
     VideoCommon::GpuSplit::Get().SetRenderFlushHook(
         [](void* argument) { static_cast<Scheduler*>(argument)->FlushDeferred(); }, &scheduler);
     VideoCommon::GpuSplit::Get().SetLendHooks(&LendEnter, &LendLeave, this);
+    // EDEN_NX2_RENDER_FOLLOWER_AMD=1: allow the render follower on AMD's Windows driver too
+    // (excluded since its port; Fritchii runs it on an RX 9070 XT).
+    const bool follower_amd = [] {
+        const char* const value = std::getenv("EDEN_NX2_RENDER_FOLLOWER_AMD");
+        return value != nullptr && value[0] == '1';
+    }();
     VideoCommon::GpuSplit::Get().ConfigureRenderFollower(
         scheduler.RenderRecordersEnabled(), scheduler.BufferArenaEnabled(),
-        device.GetDriverID() != VK_DRIVER_ID_AMD_PROPRIETARY && !device.IsMoltenVK() &&
-        device.IsHostQueryResetSupported());
+        (follower_amd || device.GetDriverID() != VK_DRIVER_ID_AMD_PROPRIETARY) &&
+            !device.IsMoltenVK() && device.IsHostQueryResetSupported());
     VideoCommon::GpuSplit::Get().WatchRenderLocks({&buffer_cache.mutex, &texture_cache.mutex});
     oot_performance_scale =
         Settings::AppliedOcarinaRenderScale() == Settings::NvidiaDlssQuality::Performance;
@@ -6897,9 +6903,17 @@ void RasterizerVulkan::UpdateDynamicStates(const GraphicsPipeline* pipeline) {
         !device.IsExtExtendedDynamicState3BlendingSupported() ||
         (pipeline ? pipeline->ColorOutputMask() : ~0U) == last_color_output_mask;
     const auto driver_id = device.GetDriverID();
+    // The AMD logic op workaround below rewrites logic_op.enable from the vertex formats on
+    // every full pass. EDEN_NX2_AMD_DYNAMIC_FAST=1: skip the full pass on AMD as elsewhere while
+    // logic_op.enable is 0, where the workaround does nothing, so the pass would record nothing.
+    static const bool amd_dynamic_fast = [] {
+        const char* const value = std::getenv("EDEN_NX2_AMD_DYNAMIC_FAST");
+        return value != nullptr && value[0] == '1';
+    }();
     const bool amd_logic_op =
-        driver_id == VkDriverIdKHR::VK_DRIVER_ID_AMD_OPEN_SOURCE ||
-        driver_id == VkDriverIdKHR::VK_DRIVER_ID_AMD_PROPRIETARY;
+        (driver_id == VkDriverIdKHR::VK_DRIVER_ID_AMD_OPEN_SOURCE ||
+         driver_id == VkDriverIdKHR::VK_DRIVER_ID_AMD_PROPRIETARY) &&
+        (!amd_dynamic_fast || regs.logic_op.enable != 0);
     if (!emulated_mesh && !topology_changed && !far_plane && !state_tracker.StencilReset() &&
         device.IsExtExtendedDynamicStateSupported() && blending_clean && !amd_logic_op &&
         (flags & dynamic_state_mask).none()) [[likely]] {
