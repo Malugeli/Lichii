@@ -3289,6 +3289,10 @@ bool TextureCacheRuntime::IsFree(u64 tick) const noexcept {
     return scheduler.IsFree(tick);
 }
 
+void TextureCacheRuntime::WaitForTick(u64 tick) {
+    scheduler.Wait(tick);
+}
+
 u64 TextureCacheRuntime::GetDeviceMemoryBudget() const {
     return device.GetDeviceMemoryBudget();
 }
