@@ -24,6 +24,7 @@
 #include <string>
 
 #include "common/assert.h"
+#include "common/cpu_features.h"
 #include "common/dkb_cpu_trace.h"
 #include "common/logging.h"
 #include "common/scope_exit.h"
@@ -553,6 +554,7 @@ void GpuSplit::WaitForSpace(size_t words) {
     }
     Publish();
     Nx2Profile::Scope scope{Nx2Profile::Zone::SplitDrain};
+    const Common::GuestTimeFreeze::Scope held_guest_time;
     const CountedWait counted{DrainSite::RingFull};
     const u64 start = Nx2Profile::Enabled() ? Nx2Profile::Ticks() : 0;
     const u64 target = write_position + words - RingWords;
@@ -597,6 +599,7 @@ void GpuSplit::Drain(DrainSite site) {
     }
     Publish();
     Nx2Profile::Scope scope{Nx2Profile::Zone::SplitDrain};
+    const Common::GuestTimeFreeze::Scope held_guest_time;
     const BackIdleTrace::FrontWait idle_trace{WaitState(site)};
     const CountedWait counted{site};
     const u64 start = Nx2Profile::Enabled() ? Nx2Profile::Ticks() : 0;

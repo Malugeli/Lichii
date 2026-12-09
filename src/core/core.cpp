@@ -109,6 +109,7 @@ void RecordGuestPresent() {
                                .count();
     g_nx2_present_times_ns[present % g_nx2_present_times_ns.size()].store(
         present_ns, std::memory_order_relaxed);
+    Common::GuestTimeFreeze::OnGuestPresent();
     Common::GuestPresentHook::Notify(present);
 }
 

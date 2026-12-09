@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+
+#include "common/cpu_features.h"
 #include <array>
 #include <cstdio>
 #include <mutex>
@@ -118,7 +120,9 @@ std::string Summary(const State& state, const char* which, Clock::time_point now
         state.over[0], state.over[1], state.over[2], state.blocked_over[0],
         state.blocked_over[1], state.blocked_over[2], state.max_ms, state.hitch_blocked_ms,
         Core::g_nx2_present_count.load(std::memory_order_relaxed),
-        blocks.empty() ? "none" : blocks);
+        blocks.empty() ? "none" : blocks,
+        static_cast<double>(Common::GuestTimeFreeze::HeldTicks()) * 1000.0 /
+            static_cast<double>(Common::g_wall_clock.NsToTicks(std::chrono::seconds{1})));
 }
 
 void Write(State& state, const std::string& text) {
@@ -152,6 +156,10 @@ BlockScope::BlockScope(Kind kind_, u64 hash_) : kind{kind_}, hash{hash_} {
     if (!Enabled()) {
         return;
     }
+    if (Common::GuestTimeFreeze::Enabled()) {
+        Common::GuestTimeFreeze::Begin();
+        freezes = true;
+    }
     State& state = GetState();
     std::scoped_lock lock{state.mutex};
     id = state.next_id++;
@@ -159,6 +167,9 @@ BlockScope::BlockScope(Kind kind_, u64 hash_) : kind{kind_}, hash{hash_} {
 }
 
 BlockScope::~BlockScope() {
+    if (freezes) {
+        Common::GuestTimeFreeze::End();
+    }
     if (id == 0) {
         return;
     }

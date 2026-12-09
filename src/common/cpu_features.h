@@ -200,4 +200,38 @@ extern const CPUCaps g_cpu_caps;
 /// @brief Global wall clock
 extern WallClock g_wall_clock;
 
+/// EDEN_NX2_GUEST_TIME_FREEZE=1 (gameplay harness): the guest clock (g_wall_clock, x64) stands
+/// still while the host blocks on the GPU (pipeline builds, the split front waiting for the back),
+/// so a replayed input script sees the same game time per frame however slow the host is, and the
+/// route stays the same from run to run. Begin/End nest across threads; the clock stays monotonic.
+namespace GuestTimeFreeze {
+[[nodiscard]] bool Enabled();
+void Begin();
+void End();
+/// EDEN_NX2_GUEST_TIME_LOCK=1: a guest present lets the guest clock run one more frame period
+/// (EDEN_NX2_GUEST_TIME_LOCK_FPS, default 60). Called from Core::RecordGuestPresent.
+void OnGuestPresent();
+/// Total guest time held back so far, in host ticks (for the log).
+[[nodiscard]] s64 HeldTicks();
+
+class Scope {
+public:
+    Scope() : active{Enabled()} {
+        if (active) {
+            Begin();
+        }
+    }
+    ~Scope() {
+        if (active) {
+            End();
+        }
+    }
+    Scope(const Scope&) = delete;
+    Scope& operator=(const Scope&) = delete;
+
+private:
+    bool active;
+};
+} // namespace GuestTimeFreeze
+
 } // namespace Common
