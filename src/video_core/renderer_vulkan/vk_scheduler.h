@@ -622,6 +622,9 @@ private:
 
         virtual void Execute(vk::CommandBuffer cmdbuf) const = 0;
 
+        /// Where the command was recorded: its type, the recording function's lambda included.
+        virtual const char* Name() const noexcept = 0;
+
         Command* GetNext() const {
             return next;
         }
@@ -645,6 +648,14 @@ private:
 
         void Execute(vk::CommandBuffer cmdbuf) const override {
             command(cmdbuf);
+        }
+
+        const char* Name() const noexcept override {
+#if defined(_MSC_VER)
+            return __FUNCSIG__;
+#else
+            return __PRETTY_FUNCTION__;
+#endif
         }
 
     private:

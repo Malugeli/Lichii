@@ -72,6 +72,7 @@ enum class Zone : u32 {
     GpuWait,              ///< Waiting for a GPU tick
     Present,              ///< Swapchain frame acquire and present
     WorkerIdle,           ///< VulkanWorker waiting for work
+    WorkerExecute,        ///< VulkanWorker executing a chunk (its submits and GPU waits apart)
     PresentWait,          ///< Present waits for the Vulkan worker or a free presentation frame
     QueueSubmit,          ///< vkQueueSubmit
     ComputeStorage,       ///< A dispatch reads and sizes its storage buffer bindings
@@ -96,7 +97,7 @@ inline constexpr std::array<const char*, static_cast<size_t>(Zone::Count)> zone_
     "fence skipped", "method", "split drain", "split wait",
     "writer wait", "list submit wait", "list GPU wait", "graphics pipeline miss",
     "compute pipeline miss", "pipeline wait", "shader capture", "texture cache", "GPU wait",
-    "present", "worker idle",
+    "present", "worker idle", "worker execute",
     "present wait", "queue submit", "compute storage", "compute images", "compute buffers",
     "compute downloads", "bind uniform stream", "bind uniform sync", "bind storage",
     "bind texel",
