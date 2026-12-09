@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cstdlib>
 #include <initializer_list>
 #include <utility>
 #include <vector>
@@ -87,6 +89,17 @@ size_t GetStreamBufferSize(const Device& device) {
     }
     return (std::min)(Common::AlignUp(size, MAX_ALIGNMENT), MAX_STREAM_BUFFER_SIZE);
 }
+
+// EDEN_NX2_STAGING_KEEP_MIB: idle upload buffers are kept while the pool's upload cache holds at
+// most this (default 256, 64 on integrated GPUs; 0: two per level up to 32 MiB, as before). An
+// area change's uploads overflow the stream buffer into separate buffers; freed after the burst,
+// the next one allocated their host memory again on the GPU thread.
+u64 StagingKeepBytes(const Device& device) {
+    const char* const value = std::getenv("EDEN_NX2_STAGING_KEEP_MIB");
+    const u64 mib = value != nullptr && value[0] != '\0' ? std::strtoull(value, nullptr, 10)
+                                                         : (device.IsIntegrated() ? 64 : 256);
+    return (std::min)(mib, u64{4096}) << 20;
+}
 } // Anonymous namespace
 
 StagingBufferPool::StagingBufferPool(const Device& device_, MemoryAllocator& memory_allocator_,
@@ -126,6 +139,10 @@ StagingBufferPool::StagingBufferPool(const Device& device_, MemoryAllocator& mem
     }
     stream_pointer = stream_buffer.Mapped();
     ASSERT_MSG(!stream_pointer.empty(), "Stream buffer must be host visible!");
+    keep_bytes = StagingKeepBytes(device);
+    LOG_INFO(Render_Vulkan,
+             "Staging pool{}: stream buffer {} MiB, idle upload buffers kept up to {} MiB",
+             clock ? " (buffer arena)" : "", stream_buffer_size >> 20, keep_bytes >> 20);
 }
 
 StagingBufferPool::~StagingBufferPool() = default;
@@ -151,8 +168,11 @@ bool StagingBufferPool::IsFree(u64 tick) const noexcept {
 
 StagingBufferRef StagingBufferPool::Request(size_t size, MemoryUsage usage, bool deferred) {
     const auto lock = LockSharedPool();
-    if (!deferred && usage == MemoryUsage::Upload && size <= stream_ring.RegionSize()) {
-        return GetStreamBuffer(size);
+    if (!deferred && usage == MemoryUsage::Upload) {
+        if (size <= stream_ring.RegionSize()) {
+            return GetStreamBuffer(size);
+        }
+        ++trace.spill_large;
     }
     return GetStagingBuffer(size, usage, deferred);
 }
@@ -171,6 +191,31 @@ void StagingBufferPool::TickFrame() {
     ReleaseCache(MemoryUsage::DeviceLocal);
     ReleaseCache(MemoryUsage::Upload);
     ReleaseCache(MemoryUsage::Download);
+    if (VideoCommon::StutterTrace::Enabled()) {
+        LogTrace();
+    }
+}
+
+void StagingBufferPool::LogTrace() {
+    const auto now = std::chrono::steady_clock::now();
+    if (now < next_trace_log) {
+        return;
+    }
+    if (next_trace_log != std::chrono::steady_clock::time_point{}) {
+        u64 kept{};
+        for (size_t level = 0; level < NUM_LEVELS; ++level) {
+            kept += u64{upload_cache[level].entries.size()} << level;
+        }
+        LOG_INFO(Render_Vulkan,
+                 "Nx2StagingPool{} last 10 s: stream={} spill_busy={} spill_large={} reuse={} "
+                 "create={} create_mib={} create_other={} freed={} upload_cached_mib={} "
+                 "keep_mib={}",
+                 clock ? "Arena" : "", trace.stream, trace.spill_busy, trace.spill_large,
+                 trace.reuse, trace.create, trace.create_bytes >> 20, trace.create_other,
+                 trace.freed, kept >> 20, keep_bytes >> 20);
+    }
+    trace = {};
+    next_trace_log = now + std::chrono::seconds{10};
 }
 
 template <typename F>
@@ -187,8 +232,10 @@ StagingBufferRef StagingBufferPool::GetStreamBuffer(size_t size) {
         [&](const auto& is_free) { return stream_ring.Allocate(size, Now(), is_free); });
     if (!offset) {
         // Avoid waiting for the previous usages to be free
+        ++trace.spill_busy;
         return GetStagingBuffer(size, MemoryUsage::Upload);
     }
+    ++trace.stream;
     return StagingBufferRef{
         .buffer = *stream_buffer,
         .device_address = stream_buffer_address,
@@ -204,6 +251,13 @@ StagingBufferRef StagingBufferPool::GetStagingBuffer(size_t size, MemoryUsage us
                                                      bool deferred) {
     if (const std::optional<StagingBufferRef> ref = TryGetReservedBuffer(size, usage, deferred)) {
         return *ref;
+    }
+    // A kept upload buffer of the next level, rather than new memory in a burst.
+    if (usage == MemoryUsage::Upload && keep_bytes != 0 && size <= (size_t{1} << 62)) {
+        const size_t larger = size_t{1} << (Common::Log2Ceil(size) + 1);
+        if (const auto ref = TryGetReservedBuffer(larger, usage, deferred)) {
+            return *ref;
+        }
     }
     return CreateStagingBuffer(size, usage, deferred);
 }
@@ -227,6 +281,7 @@ std::optional<StagingBufferRef> StagingBufferPool::TryGetReservedBuffer(size_t s
     }
     const size_t position = static_cast<size_t>(std::distance(entries.begin(), it));
     const StagingBufferRef ref = it->Ref();
+    ++trace.reuse;
     if (!deferred) {
         cache_level.iterate_index = position + 1;
         it->tick = Now();
@@ -308,6 +363,12 @@ StagingBufferRef StagingBufferPool::CreateStagingBuffer(size_t size, MemoryUsage
         };
     }
     VideoCommon::Nx2Profile::Add(VideoCommon::Nx2Profile::Counter::StagingCreates, 1);
+    if (usage == MemoryUsage::Upload) {
+        ++trace.create;
+        trace.create_bytes += buffer_ci.size;
+    } else {
+        ++trace.create_other;
+    }
     if (device.NamesObjects()) {
         ++buffer_index;
         buffer.SetObjectNameEXT(fmt::format("Staging Buffer {}", buffer_index).c_str());
@@ -405,13 +466,37 @@ void StagingBufferPool::ReleaseLevel(StagingBuffersCache& cache, size_t log2) {
     // swept every 64 frames, so after a pause each upload over 8 MiB (past the stream buffer's
     // regions) got a new dedicated allocation, written to for the first time (16 MiB on an
     // RTX 4080, idle system: 0.4 ms to create, 1.2 ms more for the first write).
+    // With keep_bytes, more are kept while the upload cache's buffers fit in it.
     constexpr size_t KeepMaxLog2 = 25;
     constexpr size_t KeepPerLevel = 2;
-    if (&cache == &upload_cache && log2 <= KeepMaxLog2) {
+    if (&cache == &upload_cache && (log2 <= KeepMaxLog2 || keep_bytes != 0)) {
+        const u64 level_bytes = u64{1} << log2;
+        u64 held{};
+        if (keep_bytes != 0) {
+            for (size_t level = 0; level < NUM_LEVELS; ++level) {
+                if (level != log2) {
+                    held += u64{cache[level].entries.size()} << level;
+                }
+            }
+            for (const StagingBuffer& entry : entries) {
+                held += IsFree(entry.tick) ? 0 : level_bytes;
+            }
+        }
         size_t idle = 0;
-        std::erase_if(entries, [this, &idle](const StagingBuffer& entry) {
-            return IsFree(entry.tick) && ++idle > KeepPerLevel;
+        const size_t before = entries.size();
+        std::erase_if(entries, [&](const StagingBuffer& entry) {
+            if (!IsFree(entry.tick)) {
+                return false;
+            }
+            ++idle;
+            if ((log2 <= KeepMaxLog2 && idle <= KeepPerLevel) ||
+                (keep_bytes != 0 && held + level_bytes <= keep_bytes)) {
+                held += level_bytes;
+                return false;
+            }
+            return true;
         });
+        trace.freed += before - entries.size();
         staging.delete_index = 0;
         if (staging.iterate_index > entries.size()) {
             staging.iterate_index = 0;
