@@ -1850,7 +1850,7 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
     submitted = true;
     if (!early_unlock) {
         buffer_cache.NoteWorkRecorded(false);
-        NoteOcarinaDraw(*pipeline);
+        NoteOcarinaDraw(*pipeline, pending_render.has_value());
     }
     if (fast_draw_on) {
         NoteResolvedDraw(pipeline, is_indexed, is_indirect, draw_serial, draw_map_serial);
@@ -1903,7 +1903,7 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
     }
 }
 
-void RasterizerVulkan::NoteOcarinaDraw(const GraphicsPipeline& pipeline) {
+void RasterizerVulkan::NoteOcarinaDraw(const GraphicsPipeline& pipeline, bool posted) {
     using VideoCore::Surface::PixelFormat;
     const auto& hashes = pipeline.ShaderHashes();
     const bool final_pass = IsOcarinaFinalPass(hashes);
@@ -1948,7 +1948,9 @@ void RasterizerVulkan::NoteOcarinaDraw(const GraphicsPipeline& pipeline) {
                 oot_4k_guest_present_addr = target.gpu_addr;
                 // Ends the render pass after the final pass: the HUD draws start another.
                 oot_4k_final_saved = false;
-                if (oot_live_dlss && !frame_dump.Capturing()) {
+                // A draw posted to GPURender is recorded after this: no copy, the 1440p frame
+                // is presented.
+                if (oot_live_dlss && !frame_dump.Capturing() && !posted) {
                     if (const VkImageView view = target.Handle(Shader::TextureType::Color2D)) {
                         oot_live_dlss->SaveFinalPass(
                             view, VideoCore::Surface::IsPixelFormatSRGB(target.format));

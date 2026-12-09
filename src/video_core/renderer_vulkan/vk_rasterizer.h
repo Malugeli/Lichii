@@ -310,8 +310,9 @@ private:
     [[nodiscard]] Tegra::Engines::Maxwell3D& DrawEngine() noexcept {
         return render_engine != nullptr ? *render_engine : *maxwell3d;
     }
-    /// What a draw leaves for Ocarina of Time's upscalers once recorded.
-    void NoteOcarinaDraw(const GraphicsPipeline& pipeline);
+    /// What a draw leaves for Ocarina of Time's upscalers once recorded (`posted`: GPURender
+    /// records it later).
+    void NoteOcarinaDraw(const GraphicsPipeline& pipeline, bool posted = false);
     void MarkOcarinaEffectsIfAlive();
 
     void FlushWork(bool ends_pass = false);
