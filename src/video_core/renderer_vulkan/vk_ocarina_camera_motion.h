@@ -24,6 +24,12 @@ class StagingBufferPool;
 /// DLSS availability, and native when FSR 3.1 is unsupported on the device.
 [[nodiscard]] VideoCommon::OcarinaUpscaleBackend ResolveOcarinaUpscaler(const Device& device);
 
+/// How the game presents the frame the 4K scene is composited into.
+struct Ocarina4kEncoding {
+    bool pq{};          ///< HDR10: PQ-encoded BT.2020; else sRGB
+    f32 paper_white{};  ///< nits, what the game was told (PQ only)
+};
+
 struct OcarinaActorMesh {
     std::vector<u8> vertices;
     std::vector<u16> indices;
@@ -41,10 +47,16 @@ public:
     ~OcarinaUpscaler();
 
     [[nodiscard]] bool EvaluationFailed() const;
-    /// Save the 1440p temporal scene copy before the game adds its HUD.
-    void SaveSceneReference(VkImageView color);
-    /// Composite the HUD from the guest image over the matching 4K scene.
-    void Composite4k(VkImageView native_composite, u64 frame);
+    /// Save the 1440p temporal scene copy before the game adds its HUD; `linear` also keeps it
+    /// unencoded, for a frame presented in HDR10.
+    void SaveSceneReference(VkImageView color, bool linear);
+    /// Copy the game's final pass result (2560x1440) right after it is drawn, before its HUD.
+    /// `srgb`: the target is an sRGB format, so the copy is encoded again as presented.
+    void SaveFinalPass(VkImageView target, bool srgb);
+    /// Composite the HUD from the guest image over the matching 4K scene. False when the saved
+    /// reference does not fit the frame's encoding (the 1440p frame is presented then).
+    [[nodiscard]] bool Composite4k(VkImageView native_composite, u64 frame,
+                                   const Ocarina4kEncoding& encoding);
     /// Copy the scene colour once the fog is drawn, before the glows and particles that have no
     /// motion vectors of their own.
     void SaveEffectsBase(VkImageView scene, VkExtent2D extent, u64 frame);
