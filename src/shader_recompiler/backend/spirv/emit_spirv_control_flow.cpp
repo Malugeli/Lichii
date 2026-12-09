@@ -10,6 +10,11 @@ void EmitJoin(EmitContext&) {
 }
 
 void EmitDemoteToHelperInvocation(EmitContext& ctx) {
+    if (Sirit::ValidId(ctx.deferred_demote)) {
+        // Ended in the epilogue (EmitContext::DefineDeferredDemote)
+        ctx.OpStore(ctx.deferred_demote, ctx.true_value);
+        return;
+    }
     if (ctx.profile.support_demote_to_helper_invocation) {
         ctx.OpDemoteToHelperInvocationEXT();
     } else {

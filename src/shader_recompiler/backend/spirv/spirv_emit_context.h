@@ -309,6 +309,7 @@ public:
     Id patch_vertices_in{};
     Id sample_id{};
     Id is_helper_invocation{};
+    Id deferred_demote{};
     Id subgroup_local_invocation_id{};
     Id subgroup_mask_eq{};
     Id subgroup_mask_lt{};
@@ -514,6 +515,7 @@ private:
     void DefineCommonTypes(const Info& info);
     void DefineCommonConstants();
     void DefineInterfaces(const IR::Program& program);
+    void DefineDeferredDemote(const IR::Program& program);
     void DefineLocalMemory(const IR::Program& program);
     void DefineSharedMemory(const IR::Program& program);
     void DefineSharedMemoryFunctions(const IR::Program& program);

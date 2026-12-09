@@ -197,6 +197,17 @@ void EmitEpilogue(EmitContext& ctx) {
     }
     if (ctx.stage == Stage::Fragment) {
         AlphaTest(ctx);
+        if (Sirit::ValidId(ctx.deferred_demote)) {
+            // The deferred demote: nothing follows that needs the invocation as a helper
+            const Id kill_label{ctx.OpLabel()};
+            const Id merge_label{ctx.OpLabel()};
+            ctx.OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
+            ctx.OpBranchConditional(ctx.OpLoad(ctx.U1, ctx.deferred_demote), kill_label,
+                                    merge_label);
+            ctx.AddLabel(kill_label);
+            ctx.OpKill();
+            ctx.AddLabel(merge_label);
+        }
     }
 }
 

@@ -772,6 +772,9 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
         .has_broken_fp16_float_controls = driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY,
         .max_compute_shared_memory_size = device.GetMaxComputeSharedMemorySize(),
         .has_broken_fp32_denorm_flush = driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY,
+        // EDEN_NX2_KEEP_DEMOTE=1: keep the plain demote (to compare pictures)
+        .has_broken_demote_in_pipeline_libraries = driver_id == VK_DRIVER_ID_AMD_PROPRIETARY &&
+                                                   std::getenv("EDEN_NX2_KEEP_DEMOTE") == nullptr,
         .ignore_nan_fp_comparisons = false,
         .has_broken_spirv_subgroup_mask_vector_extract_dynamic =
             driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY &&

@@ -9,6 +9,7 @@
 #include <climits>
 #include <numeric>
 #include <span>
+#include <string_view>
 
 #include <boost/container/static_vector.hpp>
 
@@ -20,6 +21,7 @@
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
+#include "shader_recompiler/frontend/ir/opcodes.h"
 #include "shader_recompiler/typeless_read_format.h"
 
 namespace Shader::Backend::SPIRV {
@@ -580,6 +582,7 @@ EmitContext::EmitContext(const Profile& profile_, const RuntimeInfo& runtime_inf
     DefineInterfaces(program);
     DefineMesh(program);
     DefineLocalMemory(program);
+    DefineDeferredDemote(program);
     DefineSharedMemory(program);
     DefineSharedMemoryFunctions(program);
     DefineBarrierVoteFunctions(program);
@@ -723,6 +726,40 @@ void EmitContext::DefineCommonConstants() {
 void EmitContext::DefineInterfaces(const IR::Program& program) {
     DefineInputs(program);
     DefineOutputs(program);
+}
+
+void EmitContext::DefineDeferredDemote(const IR::Program& program) {
+    // A demoted invocation keeps running as a helper and writes nothing. Where the driver still
+    // writes its colours, remember the demote and end the invocation in the epilogue instead.
+    // After the last instruction no derivative can need it, so this is the same as the demote,
+    // unless the invocation writes memory, asks whether it is a helper or votes with its warp.
+    const Info& info{program.info};
+    if (stage != Stage::Fragment || !info.uses_demote_to_helper_invocation ||
+        !profile.has_broken_demote_in_pipeline_libraries ||
+        !profile.support_demote_to_helper_invocation || info.uses_is_helper_invocation ||
+        info.uses_subgroup_vote || info.uses_subgroup_shuffles || info.uses_subgroup_mask ||
+        info.uses_subgroup_invocation_id || info.stores_global_memory) {
+        return;
+    }
+    for (const IR::Block* const block : program.blocks) {
+        for (const IR::Inst& inst : block->Instructions()) {
+            const std::string_view name{IR::NameOf(inst.GetOpcode())};
+            if (name.find("Atomic") != std::string_view::npos ||
+                name.find("WriteGlobal") != std::string_view::npos ||
+                name.find("WriteStorage") != std::string_view::npos ||
+                name.find("WriteShared") != std::string_view::npos ||
+                name.find("ImageWrite") != std::string_view::npos ||
+                name.find("Barrier") != std::string_view::npos) {
+                return;
+            }
+        }
+    }
+    deferred_demote = AddGlobalVariable(TypePointer(spv::StorageClass::Private, U1),
+                                        spv::StorageClass::Private, false_value);
+    Name(deferred_demote, "deferred_demote");
+    if (profile.supported_spirv >= 0x00010400) {
+        interfaces.push_back(deferred_demote);
+    }
 }
 
 void EmitContext::DefineLocalMemory(const IR::Program& program) {

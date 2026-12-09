@@ -111,6 +111,9 @@ struct Profile {
     u32 max_compute_shared_memory_size{};
     /// Declaring fp32 denorm flush to zero miscompiles on some drivers
     bool has_broken_fp32_denorm_flush{};
+    /// Demoted fragment invocations still write their colours in a pipeline linked from
+    /// libraries without link-time optimization (AMD Windows driver)
+    bool has_broken_demote_in_pipeline_libraries{};
     /// Dynamic vec4 indexing is broken on some OpenGL drivers
     bool has_gl_component_indexing_bug{};
     /// The precise type qualifier is broken in the fragment stage of some drivers
