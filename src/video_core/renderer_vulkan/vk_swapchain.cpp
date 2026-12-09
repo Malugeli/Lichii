@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <mutex>
 #include <string_view>
@@ -37,6 +39,28 @@
 namespace Vulkan {
 
 namespace {
+
+// EDEN_NX2_PRESENT_LOG=<file>: one line per accepted host present with the ms since the previous
+// one, generated frames included, to measure the displayed frame rate and its drops.
+void LogHostPresent() {
+    static std::FILE* const file = [] {
+        const char* const path = std::getenv("EDEN_NX2_PRESENT_LOG");
+        return path ? std::fopen(path, "w") : nullptr;
+    }();
+    if (!file) {
+        return;
+    }
+    static std::chrono::steady_clock::time_point last{};
+    static u64 count = 0;
+    const auto now = std::chrono::steady_clock::now();
+    if (last != std::chrono::steady_clock::time_point{}) {
+        std::fprintf(file, "%.3f\n", std::chrono::duration<double, std::milli>(now - last).count());
+    }
+    last = now;
+    if (++count % 240 == 0) {
+        std::fflush(file);
+    }
+}
 
 /// Streamline's DLSS Frame Generation presents and paces the frames in this format. Turning it
 /// on or off changes the present mode, which recreates the swapchain as NVIDIA asks.
@@ -408,6 +432,7 @@ bool Swapchain::Present(VkSemaphore render_semaphore, u64 present_id) {
         break;
     }
     if (accepted) {
+        LogHostPresent();
         if (const auto recovered = recovery.Succeed(std::chrono::steady_clock::now())) {
             LOG_WARNING(Render_Vulkan,
                         "Present recovered after {} ms and {} failed attempt(s), first failure {}",
