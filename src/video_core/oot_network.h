@@ -5,6 +5,7 @@
 
 #include <array>
 #include <atomic>
+#include <cstdlib>
 #include <mutex>
 
 #include "common/common_types.h"
@@ -119,6 +120,15 @@ struct TemporalSkipState {
     std::atomic<u64> skipped{};       ///< prepasses skipped
     std::atomic<u64> unfollowed{};    ///< skips no replaced output pass followed (must stay 0)
 };
+
+/// EDEN_NX2_OOT_FSR_SKIP_NETWORK=1 (TemporalSkipState)
+inline bool TemporalSkipEnabled() {
+    static const bool enabled = [] {
+        const char* const value = std::getenv("EDEN_NX2_OOT_FSR_SKIP_NETWORK");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled;
+}
 
 /// At the prepass: skip this frame's network when the latest output pass was replaced and the
 /// previous skip, if any, was followed by a replaced output pass.

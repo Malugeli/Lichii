@@ -2954,12 +2954,9 @@ VideoCommon::OotNetwork::TemporalSkipState* RasterizerVulkan::OotTemporalNetwork
     // EDEN_NX2_OOT_FSR_SKIP_NETWORK=1: the network's passes feed only the output pass, which the
     // temporal upscaler replaces with its own result from the scene, depth and camera. Only while
     // it really produces frames, and never while a frame dump captures (that disables the
-    // replacement, so the game's output pass needs the network).
-    static const bool enabled = [] {
-        const char* const value = std::getenv("EDEN_NX2_OOT_FSR_SKIP_NETWORK");
-        return value != nullptr && value[0] == '1';
-    }();
-    if (!enabled) {
+    // replacement, so the game's output pass needs the network). Called only where GPURender's
+    // state is owned: ShaderCache::KnownComputeShaderChecks lends these passes.
+    if (!VideoCommon::OotNetwork::TemporalSkipEnabled()) {
         return nullptr;
     }
     const bool failed = oot_live_dlss && oot_live_dlss->EvaluationFailed();
@@ -6618,6 +6615,10 @@ bool RasterizerVulkan::AccelerateConditionalRendering() {
     }
     RENDER_LEND_RESULT(AccelerateConditionalRendering())
     gpu_memory->FlushCaching();
+    // EDEN_NX2_QUERY_SYNC_DEFER: the condition may be resolved from the report's memory in the
+    // buffer cache (HostConditionalRenderingCompareBCImpl), which a deferred Z-pass sync has not
+    // written yet
+    FlushDeferredQuerySync();
     return query_cache.AccelerateHostConditionalRendering();
 }
 
