@@ -85,6 +85,7 @@ private:
     bool done{};
     std::filesystem::path trigger_file;
     u64 trigger_frame{~0ULL};
+    u64 trigger_present{~0ULL};
     double trigger_seconds{std::numeric_limits<double>::infinity()};
     u64 frame{};
     u64 capture_id{};

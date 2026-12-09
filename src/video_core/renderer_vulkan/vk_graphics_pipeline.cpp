@@ -131,6 +131,44 @@ std::atomic<u32> failed{};
 std::atomic<u32> depth{};
 std::atomic<u32> max_depth{};
 std::atomic<u32> from_binaries{};
+/// EDEN_NX2_FAST_LINK_SKIP=<hash>;... (diagnostic): pipelines whose hash or any of whose shader
+/// hashes is listed are built whole instead of fast-linked, to bisect a fast-link image change.
+/// "mesh" or "vertex" in the list skips every task/mesh or every vertex pipeline.
+bool Skipped(u64 pipeline_hash, const std::array<u64, 6>& shader_hashes, bool is_mesh) {
+    static const std::string text = [] {
+        const char* const env = std::getenv("EDEN_NX2_FAST_LINK_SKIP");
+        return std::string{env != nullptr ? env : ""};
+    }();
+    if ((is_mesh && text.find("mesh") != std::string::npos) ||
+        (!is_mesh && text.find("vertex") != std::string::npos)) {
+        return true;
+    }
+    static const std::vector<u64> list = [] {
+        std::vector<u64> hashes;
+        const char* const env = std::getenv("EDEN_NX2_FAST_LINK_SKIP");
+        if (env == nullptr) {
+            return hashes;
+        }
+        const std::string list_text{env};
+        size_t at = 0;
+        while (at < list_text.size()) {
+            const size_t end = std::min(list_text.find_first_of(",;", at), list_text.size());
+            if (end > at) {
+                hashes.push_back(std::strtoull(list_text.substr(at, end - at).c_str(), nullptr, 16));
+            }
+            at = end + 1;
+        }
+        LOG_INFO(Render_Vulkan, "EDEN_NX2_FAST_LINK_SKIP: {} hashes", hashes.size());
+        return hashes;
+    }();
+    if (list.empty()) {
+        return false;
+    }
+    const auto listed = [](u64 hash) {
+        return hash != 0 && std::ranges::find(list, hash) != list.end();
+    };
+    return listed(pipeline_hash) || std::ranges::any_of(shader_hashes, listed);
+}
 } // namespace FastLinkReplace
 
 struct SeparateArraySet {
@@ -4009,13 +4047,62 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, Common::ThreadWork
         PrecompileBuild::Run(device, pipeline_ci, is_mesh, spirv, o);
         return;
     }
+    // EDEN_NX2_FAST_LINK_DESCRIBE=1 (diagnostic): the state of every session-built pipeline
+    static const bool describe = std::getenv("EDEN_NX2_FAST_LINK_DESCRIBE") != nullptr;
+    if (describe) {
+        const Shader::Info& fs = stage_infos[NUM_STAGES - 1];
+        std::string blend;
+        for (u32 i = 0; i < color_blend_ci.attachmentCount; ++i) {
+            const auto& a = color_blend_ci.pAttachments[i];
+            blend += fmt::format("{}:e{},{},{},{},{},{},{},w{:x} ", i, a.blendEnable,
+                                 int(a.srcColorBlendFactor), int(a.dstColorBlendFactor),
+                                 int(a.colorBlendOp), int(a.srcAlphaBlendFactor),
+                                 int(a.dstAlphaBlendFactor), int(a.alphaBlendOp),
+                                 a.colorWriteMask);
+        }
+        std::string vi = fmt::format("dvi{} topo{} ", key.state.dynamic_vertex_input.Value(),
+                                     int(input_assembly_ci.topology));
+        for (const auto& b : vertex_bindings) {
+            if (b.stride != 0 || b.inputRate != VK_VERTEX_INPUT_RATE_VERTEX) {
+                vi += fmt::format("b{}:s{}r{} ", b.binding, b.stride, int(b.inputRate));
+            }
+        }
+        for (const auto& d : vertex_binding_divisors) {
+            vi += fmt::format("d{}:{} ", d.binding, d.divisor);
+        }
+        for (const auto& a : vertex_attributes) {
+            vi += fmt::format("a{}:b{}f{}o{} ", a.location, a.binding, int(a.format), a.offset);
+        }
+        std::string formats;
+        for (size_t i = 0; i < Maxwell::NumRenderTargets; ++i) {
+            formats += fmt::format("{:x},", static_cast<u32>(key.state.color_formats[i]));
+        }
+        LOG_INFO(Render_Vulkan,
+                 "FAST LINK DESCRIBE pipe={:016x} mesh={} stages={} hashes={:016x},{:016x},{:016x},"
+                 "{:016x},{:016x},{:016x} samples={} sshade={} a2c={} "
+                 "a2c_key={} a2one={} dyn={} eds3en={} ztest={} zwrite={} zop={} stencil={} "
+                 "discard={} fragdepth={} samplemask={} fcomp={:x} formats={} depthfmt={:x} "
+                 "dual={} eds3blend={} blend={} vi={}",
+                 key.Hash(), is_mesh, shader_stages.size(), key.unique_hashes[0],
+                 key.unique_hashes[1], key.unique_hashes[2], key.unique_hashes[3],
+                 key.unique_hashes[4], key.unique_hashes[5], int(multisample_ci.rasterizationSamples), multisample_ci.sampleShadingEnable,
+                 multisample_ci.alphaToCoverageEnable, key.state.alpha_to_coverage_enabled.Value(),
+                 multisample_ci.alphaToOneEnable, dynamic_state_ci.dynamicStateCount,
+                 key.state.extended_dynamic_state_3_enables.Value(), depth_stencil_ci.depthTestEnable,
+                 depth_stencil_ci.depthWriteEnable, int(depth_stencil_ci.depthCompareOp),
+                 depth_stencil_ci.stencilTestEnable, fs.uses_demote_to_helper_invocation,
+                 fs.stores_frag_depth, fs.stores_sample_mask, color_output_mask, formats,
+                 static_cast<u32>(key.state.depth_format.Value()),
+                 key.state.attachment0_dual_source_blend.Value(),
+                 key.state.extended_dynamic_state_3_blend.Value(), blend, vi);
+    }
     // EDEN_NX2_FAST_LINK_REPLACE: stored binaries (a replacement of an earlier session) first
     bool stored_binaries = false;
     const auto session_begin = std::chrono::steady_clock::now();
     if (fragment_workers && (!binaries || fast_link_runtime) && !mesh_emulation &&
         key.state.xfb_enabled == 0 &&
         (!rasterization_ci.rasterizerDiscardEnable || key.state.extended_dynamic_state_2) &&
-        fast_link_stages &&
+        fast_link_stages && !FastLinkReplace::Skipped(key.Hash(), key.unique_hashes, is_mesh) &&
         !(stored_binaries = FastLinkReplace::Enabled() && binaries != nullptr &&
                             binaries->HasStoredGraphics(pipeline_ci, GraphicsRecordKey(key)))) {
         try {

@@ -4,8 +4,10 @@
 
 #include <array>
 #include <chrono>
+#include <cstdlib>
 #include <future>
 #include <memory>
+#include <string>
 
 #include "common/scope_exit.h"
 #include "common/thread_worker.h"
@@ -67,28 +69,51 @@ struct FastLinkTimes {
         }
         return pipeline;
     };
-    const auto build_library = [&](VkGraphicsPipelineLibraryFlagBitsEXT subset) {
-        const bool vertex_input = subset == VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT;
-        const bool pre_raster = subset == VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT;
-        const bool fragment = subset == VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT;
-        const bool output = subset == VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT;
+    // EDEN_NX2_FAST_LINK_FUSE (diagnostic): fsout = fragment shader and output interface in one
+    // library; prefrag = pre-rasterization, fragment and output in one; vipre = vertex input and
+    // pre-rasterization in one; lto = the libraries retained and linked with link-time
+    // optimization.
+    static const std::string fuse = [] {
+        const char* const env = std::getenv("EDEN_NX2_FAST_LINK_FUSE");
+        return std::string{env != nullptr ? env : ""};
+    }();
+    const bool fs_output = fuse == "fsout";
+    const bool pre_frag = fuse == "prefrag";
+    const bool vi_pre = fuse == "vipre";
+    const bool lto = fuse == "lto";
+    constexpr VkGraphicsPipelineLibraryFlagsEXT LIB_VI =
+        VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT;
+    constexpr VkGraphicsPipelineLibraryFlagsEXT LIB_PRE =
+        VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT;
+    constexpr VkGraphicsPipelineLibraryFlagsEXT LIB_FRAG =
+        VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT;
+    constexpr VkGraphicsPipelineLibraryFlagsEXT LIB_OUT =
+        VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT;
+    const auto build_library = [&](VkGraphicsPipelineLibraryFlagsEXT subset) {
+        const bool vertex_input = (subset & LIB_VI) != 0;
+        const bool pre_raster = (subset & LIB_PRE) != 0;
+        const bool fragment = (subset & LIB_FRAG) != 0;
+        const bool output = (subset & LIB_OUT) != 0;
         const VkGraphicsPipelineLibraryCreateInfoEXT library_ci{
             .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT,
-            .flags = static_cast<VkGraphicsPipelineLibraryFlagsEXT>(subset),
+            .flags = subset,
         };
         auto rasterization = *whole.pRasterizationState;
         rasterization.rasterizerDiscardEnable = VK_FALSE;
-        const size_t slot = vertex_input ? 0 : pre_raster ? 1 : fragment ? 2 : 3;
+        const size_t slot = pre_raster ? 1 : vertex_input ? 0 : fragment ? 2 : 3;
+        const u32 first_stage = pre_raster ? 0U : pre_raster_count;
+        const u32 stage_count = (pre_raster ? pre_raster_count : 0U) + (fragment ? 1U : 0U);
+        const bool needs_pass = pre_raster || fragment || output;
         return create({
             .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
             .pNext = &library_ci,
-            .flags = whole.flags | VK_PIPELINE_CREATE_LIBRARY_BIT_KHR,
-            .stageCount = pre_raster ? pre_raster_count : fragment ? 1U : 0U,
-            .pStages = pre_raster ? &whole.pStages[0]
-                       : fragment ? &whole.pStages[pre_raster_count]
-                                  : nullptr,
+            .flags = whole.flags | VK_PIPELINE_CREATE_LIBRARY_BIT_KHR |
+                     (lto ? VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT : 0U),
+            .stageCount = stage_count,
+            .pStages = stage_count != 0 ? &whole.pStages[first_stage] : nullptr,
             .pVertexInputState = vertex_input ? whole.pVertexInputState : nullptr,
             .pInputAssemblyState = vertex_input ? whole.pInputAssemblyState : nullptr,
+            .pTessellationState = pre_raster ? whole.pTessellationState : nullptr,
             .pViewportState = pre_raster ? whole.pViewportState : nullptr,
             .pRasterizationState = pre_raster ? &rasterization : nullptr,
             .pMultisampleState = fragment || output ? whole.pMultisampleState : nullptr,
@@ -96,31 +121,36 @@ struct FastLinkTimes {
             .pColorBlendState = output ? whole.pColorBlendState : nullptr,
             .pDynamicState = whole.pDynamicState,
             .layout = pre_raster || fragment ? whole.layout : VK_NULL_HANDLE,
-            .renderPass = vertex_input ? VK_NULL_HANDLE : whole.renderPass,
-            .subpass = vertex_input ? 0U : whole.subpass,
+            .renderPass = needs_pass ? whole.renderPass : VK_NULL_HANDLE,
+            .subpass = needs_pass ? whole.subpass : 0U,
         }, slot);
     };
-    if (!is_mesh) {
-        result.libraries[0] =
-            build_library(VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT);
-    }
-    const auto build_fragment = [&] {
-        return build_library(VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT);
-    };
-    auto task = std::make_shared<std::packaged_task<vk::Pipeline()>>(build_fragment);
-    auto fragment = task->get_future();
-    if (!fragment_workers.TryQueueWork([task] { (*task)(); })) {
-        fragment = {};
-    }
-    SCOPE_EXIT {
-        if (fragment.valid()) {
-            fragment.wait();
+    if (pre_frag) {
+        if (!is_mesh) {
+            result.libraries[0] = build_library(LIB_VI);
         }
-    };
-    result.libraries[1] =
-        build_library(VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT);
-    result.libraries[2] = fragment.valid() ? fragment.get() : build_fragment();
-    result.libraries[3] = build_library(VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT);
+        result.libraries[1] = build_library(LIB_PRE | LIB_FRAG | LIB_OUT);
+    } else {
+        if (!is_mesh && !vi_pre) {
+            result.libraries[0] = build_library(LIB_VI);
+        }
+        const auto build_fragment = [&] { return build_library(fs_output ? (LIB_FRAG | LIB_OUT) : LIB_FRAG); };
+        auto task = std::make_shared<std::packaged_task<vk::Pipeline()>>(build_fragment);
+        auto fragment = task->get_future();
+        if (!fragment_workers.TryQueueWork([task] { (*task)(); })) {
+            fragment = {};
+        }
+        SCOPE_EXIT {
+            if (fragment.valid()) {
+                fragment.wait();
+            }
+        };
+        result.libraries[1] = build_library(vi_pre && !is_mesh ? (LIB_VI | LIB_PRE) : LIB_PRE);
+        result.libraries[2] = fragment.valid() ? fragment.get() : build_fragment();
+        if (!fs_output) {
+            result.libraries[3] = build_library(LIB_OUT);
+        }
+    }
 
     std::array<VkPipeline, 4> handles{};
     u32 handle_count = 0;
@@ -137,7 +167,7 @@ struct FastLinkTimes {
     result.pipeline = create({
         .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
         .pNext = &link_ci,
-        .flags = whole.flags,
+        .flags = whole.flags | (lto ? VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT : 0U),
         .layout = whole.layout,
         .renderPass = whole.renderPass,
         .subpass = whole.subpass,

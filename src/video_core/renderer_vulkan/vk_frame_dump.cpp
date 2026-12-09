@@ -21,6 +21,7 @@
 #include "common/settings.h"
 #include "common/stb.h"
 #include "common/zstd_compression.h"
+#include "core/core.h"
 #include "video_core/nx2_debug_control.h"
 #include "video_core/renderer_vulkan/maxwell_to_vk.h"
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
@@ -1217,6 +1218,9 @@ void FrameDumpSchedule::Configure(std::string_view at, std::filesystem::path tri
         trigger_file = std::move(trigger_file_);
     } else if (at.ends_with('f')) {
         trigger_frame = std::strtoull(std::string{at}.c_str(), nullptr, 10);
+    } else if (at.ends_with('p')) {
+        // The guest present count (Core::g_nx2_present_count): the same game frame in every TAS run
+        trigger_present = std::strtoull(std::string{at}.c_str(), nullptr, 10);
     } else {
         trigger_seconds = std::strtod(std::string{at}.c_str(), nullptr);
     }
@@ -1232,6 +1236,7 @@ bool FrameDumpSchedule::Arm(bool sampled_, bool buffers_, u64 id, bool shaders_)
     buffers = buffers_;
     shaders = shaders_;
     trigger_frame = 0;
+    trigger_present = ~0ULL;
     capture_id = id;
     return true;
 }
@@ -1248,6 +1253,7 @@ FrameDumpSchedule::Step FrameDumpSchedule::Tick(double elapsed_seconds) {
     }
     std::error_code error;
     if (frame < trigger_frame && elapsed_seconds < trigger_seconds &&
+        Core::g_nx2_present_count.load(std::memory_order_relaxed) < trigger_present &&
         (trigger_file.empty() || frame % 30 != 0 ||
          !std::filesystem::exists(trigger_file, error))) {
         return Step::None;
