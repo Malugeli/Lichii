@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
+#include <cstdlib>
 #include <limits>
 #include <optional>
 #include <type_traits>
@@ -30,6 +32,7 @@
 #include "common/logging.h"
 #include "common/memory_detect.h"
 #include <ranges>
+#include "video_core/nx2_stutter_trace.h"
 #include "video_core/vulkan_common/unbacked_fallback.h"
 #include "video_core/vulkan_common/vma.h"
 #include "video_core/vulkan_common/vulkan_device.h"
@@ -74,6 +77,66 @@ void NoteImageFreed(VmaAllocator allocator, VmaAllocation allocation) noexcept {
 }
 
 namespace {
+
+// Why VMA gives an image memory of its own (vkAllocateMemory on the calling thread, with
+// dedicated info the memory reserve can't serve). Unknown: not asked (EDEN_NX2_IMAGE_POOL=0).
+enum DedicatedReason : u32 {
+    DedicatedUnknown,
+    DedicatedRequired,
+    DedicatedPreferred,
+    DedicatedLarge,
+    DedicatedHinted,
+    DedicatedReasonCount,
+};
+
+/// EDEN_NX2_STUTTER_TRACE: where image memory came from, logged at most every 10 s.
+struct ImageMemoryCounts {
+    std::atomic<u64> pooled{}, pooled_bytes{};
+    std::atomic<u64> blocks{}, blocks_bytes{};
+    std::atomic<u64> dedicated{}, dedicated_bytes{};
+    std::array<std::atomic<u64>, DedicatedReasonCount> reasons{};
+    std::atomic<s64> next_log{};
+};
+ImageMemoryCounts image_memory_counts;
+
+void CountImageMemory(VmaAllocator allocator, VmaAllocation allocation, bool pooled,
+                      u32 reason) {
+    auto& counts = image_memory_counts;
+    VmaAllocationInfo2 info{};
+    vmaGetAllocationInfo2(allocator, allocation, &info);
+    const u64 size = info.allocationInfo.size;
+    if (pooled) {
+        counts.pooled.fetch_add(1, std::memory_order_relaxed);
+        counts.pooled_bytes.fetch_add(size, std::memory_order_relaxed);
+    } else if (info.dedicatedMemory) {
+        counts.dedicated.fetch_add(1, std::memory_order_relaxed);
+        counts.dedicated_bytes.fetch_add(size, std::memory_order_relaxed);
+        counts.reasons[reason].fetch_add(1, std::memory_order_relaxed);
+    } else {
+        counts.blocks.fetch_add(1, std::memory_order_relaxed);
+        counts.blocks_bytes.fetch_add(size, std::memory_order_relaxed);
+    }
+    const s64 now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count();
+    s64 next = counts.next_log.load(std::memory_order_relaxed);
+    constexpr s64 Interval = std::chrono::nanoseconds{std::chrono::seconds{10}}.count();
+    if (now < next || !counts.next_log.compare_exchange_strong(next, now + Interval,
+                                                               std::memory_order_relaxed)) {
+        return;
+    }
+    const auto take = [](std::atomic<u64>& value) {
+        return value.exchange(0, std::memory_order_relaxed);
+    };
+    LOG_INFO(Render_Vulkan,
+             "Nx2ImageMemory last 10 s: pooled={} ({} MiB) blocks={} ({} MiB) dedicated={} "
+             "({} MiB; required={} preferred={} large={} hinted={} unknown={})",
+             take(counts.pooled), take(counts.pooled_bytes) >> 20, take(counts.blocks),
+             take(counts.blocks_bytes) >> 20, take(counts.dedicated),
+             take(counts.dedicated_bytes) >> 20, take(counts.reasons[DedicatedRequired]),
+             take(counts.reasons[DedicatedPreferred]), take(counts.reasons[DedicatedLarge]),
+             take(counts.reasons[DedicatedHinted]), take(counts.reasons[DedicatedUnknown]));
+}
 
 // Helpers translating MemoryUsage to flags/usage
 
@@ -248,6 +311,28 @@ MemoryAllocator::MemoryAllocator(const Device &device_)
             }
         });
     }
+
+    // Images VMA would make dedicated go to pools of 16 and 64 MiB blocks instead, which the
+    // memory reserve keeps and makes ahead (Device's InitMemoryReserve): an area's first frames
+    // made render targets and decode images each with its own vkAllocateMemory (dedicated info,
+    // never served by the reserve). Discrete GPUs only: the pools keep an empty block each.
+    const char* const level = std::getenv("EDEN_NX2_IMAGE_POOL");
+    image_pool_level = level != nullptr && level[0] != '\0'
+                           ? static_cast<u32>(std::strtoul(level, nullptr, 10))
+                           : 1;
+    const auto& dld = device.GetDispatchLoader();
+    if (device.ApiVersion() >= VK_API_VERSION_1_3) {
+        device_image_requirements = reinterpret_cast<PFN_vkGetDeviceImageMemoryRequirements>(
+            dld.vkGetDeviceProcAddr(*device.GetLogical(), "vkGetDeviceImageMemoryRequirements"));
+    }
+    if (device_image_requirements == nullptr && device.IsKhrMaintenance4Supported()) {
+        device_image_requirements = reinterpret_cast<PFN_vkGetDeviceImageMemoryRequirements>(
+            dld.vkGetDeviceProcAddr(*device.GetLogical(), "vkGetDeviceImageMemoryRequirementsKHR"));
+    }
+    if (device.IsIntegrated() || device_image_requirements == nullptr) {
+        image_pool_level = 0;
+    }
+    LOG_INFO(Render_Vulkan, "Image pools: level {} (EDEN_NX2_IMAGE_POOL)", image_pool_level);
 }
 
 MemoryAllocator::~MemoryAllocator() = default;
@@ -290,6 +375,74 @@ LargeImageAdmission MakeLargeImageAdmission(const Device& device, u64 texels, u6
 }
 
 } // Anonymous namespace
+
+VmaPool MemoryAllocator::ImagePool(const VkImageCreateInfo& ci,
+                                   const VmaAllocationCreateInfo& alloc_ci, bool dedicated,
+                                   u32& reason) const {
+    if (image_pool_level == 0 ||
+        (ci.flags & (VK_IMAGE_CREATE_DISJOINT_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT)) != 0) {
+        return VK_NULL_HANDLE;
+    }
+    const VkDeviceImageMemoryRequirements info{
+        .sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS,
+        .pNext = nullptr,
+        .pCreateInfo = &ci,
+        .planeAspect = static_cast<VkImageAspectFlagBits>(0),
+    };
+    VkMemoryDedicatedRequirements dedicated_requirements{
+        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS,
+        .pNext = nullptr,
+        .prefersDedicatedAllocation = VK_FALSE,
+        .requiresDedicatedAllocation = VK_FALSE,
+    };
+    VkMemoryRequirements2 requirements{
+        .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2,
+        .pNext = &dedicated_requirements,
+        .memoryRequirements{},
+    };
+    device_image_requirements(*device.GetLogical(), &info, &requirements);
+    const u64 size = requirements.memoryRequirements.size;
+    // VMA's order: the driver's answer, then its heuristic (over half of its 16 MiB blocks,
+    // Device's preferredLargeHeapBlockSize), then the caller's flag.
+    if (dedicated_requirements.requiresDedicatedAllocation) {
+        reason = DedicatedRequired;
+        return VK_NULL_HANDLE;
+    }
+    if (dedicated_requirements.prefersDedicatedAllocation) {
+        reason = DedicatedPreferred;
+    } else if (size > Device::SeparatePoolBlockSize / 2) {
+        reason = DedicatedLarge;
+    } else if (dedicated) {
+        reason = DedicatedHinted;
+    } else {
+        return VK_NULL_HANDLE; // The default blocks take it.
+    }
+    // The driver's preference (render targets on some drivers) stays unless asked for.
+    if (reason == DedicatedPreferred && image_pool_level < 2) {
+        return VK_NULL_HANDLE;
+    }
+    const auto kind = size <= Device::SeparatePoolBlockSize ? Device::SeparatePool::Images
+                      : size <= Device::LargeImagePoolBlockSize
+                          ? Device::SeparatePool::LargeImages
+                          : Device::SeparatePool::Count;
+    if (kind == Device::SeparatePool::Count) {
+        return VK_NULL_HANDLE;
+    }
+    u32 memory_type{};
+    {
+        std::scoped_lock lk{image_type_mutex};
+        const u64 key = (u64{requirements.memoryRequirements.memoryTypeBits} << 32) | ci.usage;
+        if (const auto it = image_memory_types.find(key); it != image_memory_types.end()) {
+            memory_type = it->second;
+        } else if (vmaFindMemoryTypeIndexForImageInfo(allocator, &ci, &alloc_ci, &memory_type) ==
+                   VK_SUCCESS) {
+            image_memory_types.emplace(key, memory_type);
+        } else {
+            return VK_NULL_HANDLE;
+        }
+    }
+    return device.GetSeparatePool(kind, memory_type);
+}
 
 VkResult MemoryAllocator::AllocateImage(const VkImageCreateInfo &ci, bool dedicated, bool may_fail,
                                         vk::Image &image) const {
@@ -364,8 +517,22 @@ VkResult MemoryAllocator::AllocateImage(const VkImageCreateInfo &ci, bool dedica
     if (plan == LargeImagePlan::Admit) {
         image_ci.pUserData = AdmittedImageMarker();
     }
-    VkResult result = huge ? VK_ERROR_OUT_OF_DEVICE_MEMORY
-                           : vmaCreateImage(allocator, &ci, &image_ci, &handle, &allocation, &alloc_info);
+    // An image VMA would make dedicated, in an image pool; if that fails, the usual way.
+    u32 dedicated_reason = DedicatedUnknown;
+    bool pooled = false;
+    if (plan == LargeImagePlan::Back) {
+        if (const VmaPool pool = ImagePool(ci, alloc_ci, dedicated, dedicated_reason)) {
+            VmaAllocationCreateInfo pool_ci = image_ci;
+            pool_ci.flags &= ~VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+            pool_ci.pool = pool;
+            pooled = vmaCreateImage(allocator, &ci, &pool_ci, &handle, &allocation,
+                                    &alloc_info) == VK_SUCCESS;
+        }
+    }
+    VkResult result = pooled ? VK_SUCCESS
+                      : huge ? VK_ERROR_OUT_OF_DEVICE_MEMORY
+                             : vmaCreateImage(allocator, &ci, &image_ci, &handle, &allocation,
+                                              &alloc_info);
     if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && !huge) {
         std::function<bool()> reclaim;
         {
@@ -427,6 +594,9 @@ VkResult MemoryAllocator::AllocateImage(const VkImageCreateInfo &ci, bool dedica
         NoteAdmittedImage(allocator, allocation);
     }
     NoteHostPlacement(allocation, alloc_info.size, true);
+    if (VideoCommon::StutterTrace::Enabled() && allocation != VK_NULL_HANDLE) {
+        CountImageMemory(allocator, allocation, pooled, dedicated_reason);
+    }
 
     // Log GPU memory allocation for images
     if (GPU::Logging::IsActive() &&
