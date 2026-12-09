@@ -1499,7 +1499,8 @@ VmaPool Device::GetSeparatePool(SeparatePool kind, u32 memory_type) const {
         const VmaPoolCreateInfo ci{
             .memoryTypeIndex = memory_type,
             .flags = 0,
-            .blockSize = kind == SeparatePool::DeviceBuffers ? device_buffer_pool_block_size
+            .blockSize = kind == SeparatePool::DeviceBuffers  ? device_buffer_pool_block_size
+                         : kind == SeparatePool::LargeImages ? LargeImagePoolBlockSize
                                                              : SeparatePoolBlockSize,
             .minBlockCount = 0,
             .maxBlockCount = 0,

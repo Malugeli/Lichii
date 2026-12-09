@@ -637,7 +637,8 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
             }
         }
     };
-    const u64 usage_at_start = total_used_memory;
+    // Without the memory queued write-backs give back once they land (UsedMemory).
+    const u64 usage_at_start = UsedMemory();
     Configure(false);
     // Images newer ones partly overwrote (BadOverlap: their bytes belong to the newer images, so
     // they are dropped without a download) get a tighter age under memory pressure so transient
@@ -671,8 +672,10 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
     if (!out_of_memory) {
         FlushWriteBacks();
     }
-    if (out_of_memory || total_used_memory >= critical_memory ||
-        (at_critical && total_used_memory >= usage_at_start)) {
+    // Images whose write-backs wait in gc_write_backs are freed already (UsedMemory): counted as
+    // used, they took the aggressive pass after every pass that only queued write-backs.
+    if (out_of_memory || UsedMemory() >= critical_memory ||
+        (at_critical && UsedMemory() >= usage_at_start)) {
         Configure(true);
         Collect();
     }
@@ -950,6 +953,33 @@ void TextureCache<P>::LandGcWriteBacks() {
 template <class P>
 void TextureCache<P>::LandGcWriteBacksUnder(DAddr cpu_addr, size_t size) {
     const DAddr end = cpu_addr + size;
+    // A guest write reaching this cache from OnCacheInvalidations is still pending while it
+    // does, so LandGcWriteBack would keep the images under it after waiting for their copies:
+    // they stay cached now, without the wait.
+    if (pending_cpu_writes) {
+        boost::container::small_vector<ImageId, 4> kept;
+        for (const GcWriteBack& entry : gc_write_backs) {
+            const ImageBase& image = slot_images[entry.image_id];
+            bool under = false;
+            ForEachWrittenRange(image, [&](DAddr begin, DAddr range_end) {
+                under |= begin < end && cpu_addr < range_end;
+            });
+            if (!under) {
+                continue;
+            }
+            const auto [landing_begin, landing_end] = GcWriteBackLanding(image);
+            bool pending = false;
+            pending_cpu_writes([&](DAddr addr, size_t write_size) {
+                pending |= addr < landing_end && landing_begin < addr + write_size;
+            });
+            if (pending) {
+                kept.push_back(entry.image_id);
+            }
+        }
+        for (const ImageId image_id : kept) {
+            DropGcWriteBack(image_id);
+        }
+    }
     size_t count = 0;
     for (size_t index = 0; index < gc_write_backs.size(); ++index) {
         bool under = false;
