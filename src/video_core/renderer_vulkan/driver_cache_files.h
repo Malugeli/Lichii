@@ -12,6 +12,8 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include <fmt/format.h>
@@ -204,6 +206,73 @@ inline u64 ReserveBytes() {
     }();
     return reserve;
 }
+
+/// Precompile byte budget (EDEN_NX2_PRECOMPILE_DRIVER_BUDGET=0 turns it off). The precompile stops
+/// before either limit is passed, so neither the driver's wrap nor its folder pruning evicts:
+/// - file: no cache file that grew during the precompile may reach WrapBytes - ReserveBytes()
+///   (the wrap overwrites the oldest entries, the precompile's own);
+/// - folder: all cache files together stay below EDEN_NX2_DRIVER_CACHE_FOLDER_MIB (default 4160).
+///   On 2026-12-09 the driver deleted 7 of 11 other cache files when a 3.6 GB precompile file
+///   brought the folder to ~4.9 GB; the folder's exact limit is not measured, the default assumes
+///   the per-file wrap size.
+/// File sizes only (64 MiB steps, never below the used bytes), cheap enough to poll.
+struct Budget {
+    bool enabled{};
+    u64 file_limit{};
+    u64 folder_limit{};
+    std::unordered_map<std::string, u64> sizes_before;
+    u64 folder_before{};
+
+    static std::unordered_map<std::string, u64> Sizes() {
+        std::unordered_map<std::string, u64> sizes;
+        std::error_code ec;
+        const auto dir = Directory();
+        if (dir.empty()) {
+            return sizes;
+        }
+        for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+            if (entry.path().extension() == ".parc") {
+                std::error_code size_ec;
+                const u64 size = entry.file_size(size_ec);
+                sizes.emplace(entry.path().filename().string(), size_ec ? 0 : size);
+            }
+        }
+        return sizes;
+    }
+
+    static Budget Start() {
+        Budget b;
+        const char* const off = std::getenv("EDEN_NX2_PRECOMPILE_DRIVER_BUDGET");
+        b.enabled = !Directory().empty() && (off == nullptr || std::string_view{off} != "0");
+        const char* const folder = std::getenv("EDEN_NX2_DRIVER_CACHE_FOLDER_MIB");
+        b.folder_limit = folder ? std::strtoull(folder, nullptr, 10) << 20 : WrapBytes;
+        b.file_limit = WrapBytes > ReserveBytes() ? WrapBytes - ReserveBytes() : 0;
+        b.sizes_before = Sizes();
+        for (const auto& [name, size] : b.sizes_before) {
+            b.folder_before += size;
+        }
+        return b;
+    }
+
+    /// Bytes the precompile may still add (0: stop), and why it is the smaller one
+    u64 Left(const char** limited_by = nullptr) const {
+        u64 folder = 0;
+        u64 largest_grown = 0;
+        for (const auto& [name, size] : Sizes()) {
+            folder += size;
+            const auto it = sizes_before.find(name);
+            if (it == sizes_before.end() || size > it->second) {
+                largest_grown = std::max(largest_grown, size);
+            }
+        }
+        const u64 folder_left = folder < folder_limit ? folder_limit - folder : 0;
+        const u64 file_left = largest_grown < file_limit ? file_limit - largest_grown : 0;
+        if (limited_by != nullptr) {
+            *limited_by = folder_left <= file_left ? "folder" : "file";
+        }
+        return std::min(folder_left, file_left);
+    }
+};
 
 /// The guarded file (set by the guard at title load or by the precompile), empty when unknown
 inline std::string& GuardedFile() {

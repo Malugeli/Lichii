@@ -4074,6 +4074,48 @@ void PipelineCache::GraphicsPrecompile(
             units.push_back({.programs = t, .mesh = true, .has_task = has_task, .state = state});
         }
     }
+    // Priority, for the driver cache budget: units the records (the route's own pipelines) use
+    // as they are first, then units with a recorded pixel program and pre-rasterization program,
+    // then units with one recorded program, then the rest. A cut by the budget drops the last.
+    std::array<size_t, 4> rank_units{};
+    {
+        const std::set<ProgramTuple> recorded_exact(recorded_tuples.begin(),
+                                                    recorded_tuples.end());
+        std::unordered_set<u64> recorded_pixel, recorded_pre;
+        for (const ProgramTuple& t : recorded_tuples) {
+            for (size_t slot = 0; slot < t.size(); ++slot) {
+                if (t[slot] != 0) {
+                    (slot == 5 ? recorded_pixel : recorded_pre).insert(t[slot]);
+                }
+            }
+        }
+        const auto rank = [&](const Unit& unit) -> size_t {
+            if (recorded_exact.contains(unit.programs)) {
+                return 0;
+            }
+            bool pre = false;
+            for (size_t slot = 0; slot < 5; ++slot) {
+                pre |= unit.programs[slot] != 0 && recorded_pre.contains(unit.programs[slot]);
+            }
+            const bool pixel = recorded_pixel.contains(unit.programs[5]);
+            return pre && pixel ? 1 : pre || pixel ? 2 : 3;
+        };
+        std::vector<std::pair<size_t, Unit>> ranked;
+        ranked.reserve(units.size());
+        for (const Unit& unit : units) {
+            const size_t r = rank(unit);
+            ++rank_units[r];
+            ranked.emplace_back(r, unit);
+        }
+        std::ranges::stable_sort(ranked, {}, &std::pair<size_t, Unit>::first);
+        for (size_t i = 0; i < units.size(); ++i) {
+            units[i] = ranked[i].second;
+        }
+        LOG_INFO(Render_Vulkan,
+                 "GRAPHICS PRECOMPILE priority: units recorded as they are {}, recorded pre and "
+                 "pixel programs {}, one recorded program {}, other {}",
+                 rank_units[0], rank_units[1], rank_units[2], rank_units[3]);
+    }
     if (mesh_states_from_files) {
         LOG_INFO(Render_Vulkan,
                  "GRAPHICS PRECOMPILE mesh states from the game files: {} task inits, {} mesh "
@@ -4152,7 +4194,44 @@ void PipelineCache::GraphicsPrecompile(
             stage_writer.reset();
         }
     }
-    for (size_t phase = 0; phase < phases.size() && !stop.stop_requested(); ++phase) {
+    // Driver cache budget (DriverCacheFiles::Budget): the precompile stops before the driver
+    // would wrap its file or prune its folder
+    const DriverCacheFiles::Budget budget = DriverCacheFiles::Budget::Start();
+    std::atomic<bool> budget_full{};
+    std::atomic<size_t> budget_stop_item{~size_t{0}};
+    std::atomic<u64> budget_left_hint{~0ULL};
+    if (budget.enabled) {
+        const char* limited_by = "";
+        const u64 left = budget.Left(&limited_by);
+        LOG_INFO(Render_Vulkan,
+                 "GRAPHICS PRECOMPILE DRIVER BUDGET start: folder {} MiB of {} MiB, file limit "
+                 "{} MiB -> {} MiB may be added (limited by the {})",
+                 budget.folder_before >> 20, budget.folder_limit >> 20, budget.file_limit >> 20,
+                 left >> 20, limited_by);
+    }
+    // Next check: every 64 units, and every 8 once less than 256 MiB is left
+    const auto budget_check = [&](size_t item) {
+        if (!budget.enabled || budget_full) {
+            return;
+        }
+        static constexpr u64 Margin = 64ULL << 20; // One growth step of the driver's file
+        const char* limited_by = "";
+        const u64 left = budget.Left(&limited_by);
+        budget_left_hint.store(left, std::memory_order_relaxed);
+        if (left <= Margin) {
+            bool expected = false;
+            if (budget_full.compare_exchange_strong(expected, true)) {
+                budget_stop_item = item;
+                LOG_WARNING(Render_Vulkan,
+                            "GRAPHICS PRECOMPILE DRIVER BUDGET reached at unit {} of {} ({} MiB "
+                            "left, limited by the {}): the remaining units are not precompiled, "
+                            "so the driver neither wraps its cache file nor prunes its folder",
+                            item, units.size(), left >> 20, limited_by);
+            }
+        }
+    };
+    for (size_t phase = 0; phase < phases.size() && !stop.stop_requested() && !budget_full;
+         ++phase) {
         const PrecompileClassSet& phase_classes = phases[phase];
         // "<classes>@<MiB>" (padding): stop the phase once the driver cache grew by that much
         const u64 phase_cap =
@@ -4188,9 +4267,19 @@ void PipelineCache::GraphicsPrecompile(
                         }
                     }
                 };
-                for (size_t item = next++;
-                     item < units.size() && !stop.stop_requested() && !phase_full;
+                for (size_t item = next++; item < units.size() && !stop.stop_requested() &&
+                                           !phase_full && !budget_full;
                      item = next++) {
+                    if (budget.enabled &&
+                        item % (budget_left_hint.load(std::memory_order_relaxed) < (256ULL << 20)
+                                    ? 8
+                                    : 64) ==
+                            0) {
+                        budget_check(item);
+                        if (budget_full) {
+                            break;
+                        }
+                    }
                     if (phase_cap != 0 && item % 64 == 0) {
                         if (cache_bytes() - phase_cache_before >= phase_cap) {
                             phase_full = true;
@@ -4559,6 +4648,18 @@ void PipelineCache::GraphicsPrecompile(
         variant_counts += fmt::format(" {}:distinct={}/new_compiled={}", PrecompileVariantNames[v],
                                       shared.variant_spirv[v].size(), totals.variant_new[v]);
     }
+    if (budget.enabled) {
+        const char* limited_by = "";
+        const u64 left = budget.Left(&limited_by);
+        const size_t stop_item = budget_stop_item.load();
+        LOG_INFO(Render_Vulkan,
+                 "GRAPHICS PRECOMPILE DRIVER BUDGET end: {} | {} MiB left (limited by the {}) | "
+                 "units by priority: recorded {}, pre and pixel {}, one program {}, other {}",
+                 budget_full ? fmt::format("stopped at unit {} of {}", stop_item, units.size())
+                             : std::string{"every unit fitted"},
+                 left >> 20, limited_by, rank_units[0], rank_units[1], rank_units[2],
+                 rank_units[3]);
+    }
     LOG_INFO(Render_Vulkan,
              "GRAPHICS PRECOMPILE DONE{} mode={} units={} (mesh units without recorded state {}) "
              "translations={} translate_failed={} builds={} build_failed={} skipped_all_seen={} "
@@ -4757,12 +4858,30 @@ void PipelineCache::PrecompileRecordPipelines(
     std::vector<u64> built;
     const size_t thread_count = std::min<size_t>(
         std::clamp<size_t>(std::thread::hardware_concurrency(), 3, 64) - 2, jobs.size());
+    // The AMD driver keeps these pipelines in its own cache file as well: the same byte budget
+    // as the library precompile (DriverCacheFiles::Budget)
+    const DriverCacheFiles::Budget budget = DriverCacheFiles::Budget::Start();
+    std::atomic<bool> budget_full{};
     {
         std::vector<std::jthread> threads;
         for (size_t t = 0; t < thread_count; ++t) {
             threads.emplace_back([&] {
-                for (size_t item = next++; item < jobs.size() && !stop.stop_requested();
+                for (size_t item = next++;
+                     item < jobs.size() && !stop.stop_requested() && !budget_full;
                      item = next++) {
+                    if (budget.enabled && item % 64 == 0) {
+                        const char* limited_by = "";
+                        if (const u64 left = budget.Left(&limited_by); left <= (64ULL << 20)) {
+                            if (!budget_full.exchange(true)) {
+                                LOG_WARNING(Render_Vulkan,
+                                            "PRECOMPILE RECORDS DRIVER BUDGET reached at {} of {} "
+                                            "({} MiB left, limited by the {}): the rest are built "
+                                            "when drawn",
+                                            item, jobs.size(), left >> 20, limited_by);
+                            }
+                            break;
+                        }
+                    }
                     const Job& job = jobs[item];
                     std::unique_ptr<GraphicsPipeline> pipeline;
                     try {
