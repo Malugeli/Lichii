@@ -486,9 +486,46 @@ std::vector<u32> EmitStageSpirv(const Device& device, const Shader::Profile& pro
     return code;
 }
 
+/// EDEN_NX2_COMPUTE_SPIRV_LOG: who emits the compute SPIR-V on this thread ("run": a dispatch,
+/// "boot": a cache record, "pre": the compute precompile of the game files)
+thread_local const char* t_compute_spirv_tag = "run";
+
+std::FILE* ComputeSpirvLogFile() {
+    static std::FILE* const file = [] {
+        const char* const path = std::getenv("EDEN_NX2_COMPUTE_SPIRV_LOG");
+        return path != nullptr && *path != '\0' ? std::fopen(path, "a") : nullptr;
+    }();
+    return file;
+}
+
+/// EDEN_NX2_COMPUTE_SPIRV_LOG: one line of the compute log
+void LogComputeLine(const std::string& line) {
+    std::FILE* const file = ComputeSpirvLogFile();
+    if (file == nullptr) {
+        return;
+    }
+    static std::mutex mutex;
+    std::scoped_lock lock{mutex};
+    std::fprintf(file, "%s\n", line.c_str());
+    std::fflush(file);
+}
+
+/// EDEN_NX2_COMPUTE_SPIRV_LOG=<file>: one line per compute module with the shader hash and a hash
+/// of its SPIR-V, to see whether the compute precompile emitted what a dispatch later needs.
+void LogComputeSpirv(std::span<const u32> code, u64 shader_hash) {
+    if (ComputeSpirvLogFile() == nullptr) {
+        return;
+    }
+    const u64 spirv = Common::CityHash64(reinterpret_cast<const char*>(code.data()),
+                                         code.size() * sizeof(u32));
+    LogComputeLine(fmt::format("{} shader={:016x} spirv={:016x} words={}", t_compute_spirv_tag,
+                               shader_hash, spirv, code.size()));
+}
+
 /// Also keeps the SPIR-V, compressed, for frame dumps.
 vk::ShaderModule MakeComputeModule(const Device& device, std::span<const u32> code, u64 shader_hash,
                                    std::vector<u8>& kept_spirv) {
+    LogComputeSpirv(code, shader_hash);
     kept_spirv = Common::Compression::CompressDataZSTD(reinterpret_cast<const u8*>(code.data()),
                                                        code.size() * sizeof(u32), 1);
     device.SaveShader(code);
@@ -5124,6 +5161,11 @@ void PipelineCache::LoadPipelinesV2(u64 title_id,
     if (std::getenv("EDEN_NX2_GRAPHICS_PRECOMPILE") != nullptr && !stop_loading.stop_requested()) {
         GraphicsPrecompile(title_id, precompile_plan, stop_loading);
     }
+    // EDEN_NX2_COMPUTE_PRECOMPILE: the game files' compute programs, compiled by the driver
+    // before the game starts (and before EDEN_NX2_PRECOMPILE_HOLD).
+    if (std::getenv("EDEN_NX2_COMPUTE_PRECOMPILE") != nullptr && !stop_loading.stop_requested()) {
+        ComputePrecompile(title_id, plan, stop_loading);
+    }
     if (std::getenv("EDEN_NX2_PRECOMPILE_MEASURE") != nullptr && !stop_loading.stop_requested()) {
         MeasureRecordedBuilds(measure_plan, stop_loading);
     }
@@ -5292,6 +5334,10 @@ void PipelineCache::LoadPipelinesV2(u64 title_id,
                             }
                             pools.ReleaseContents();
                             const bool probe = scope == CachedComputeScope::AnyLayoutOnly;
+                            t_compute_spirv_tag = "boot";
+                            SCOPE_EXIT {
+                                t_compute_spirv_tag = "run";
+                            };
                             auto entry = CreateComputePipeline(pools, lookup, env,
                                                                state.statistics.get(), false,
                                                                nullptr, probe);
@@ -5598,8 +5644,75 @@ u64 WarmVariant(bool persisted) {
 }
 } // Anonymous namespace
 
+void PipelineCache::ComputePrecompile(
+    u64 title_id, std::span<const VideoCommon::ShaderCacheV2::LogRecord* const> plan,
+    std::stop_token stop_loading) {
+    namespace ShaderWarm = VideoCommon::ShaderWarm;
+    namespace CacheV2 = VideoCommon::ShaderCacheV2;
+    const auto begin = std::chrono::steady_clock::now();
+    // A program from the game files records no reads. Its storage pointer slots get the answers
+    // the title's recorded compute pipelines gave for the same slots (the most common one), so a
+    // program of a family whose other members were recorded reads its pointers as they did.
+    std::unordered_map<u64, std::array<u32, 2>> slot_votes;
+    size_t template_records = 0;
+    for (const CacheV2::LogRecord* const record : plan) {
+        if (record->kind != CacheV2::RecordKind::Compute) {
+            continue;
+        }
+        Common::UniqueFunction<void, std::istream&, FileEnvironment> read_compute{
+            [&](std::istream& file, FileEnvironment env) {
+                ComputePipelineCacheKey key;
+                file.read(reinterpret_cast<char*>(&key), sizeof(key));
+                for (const auto& [slot, mapped] : env.StoragePointerTypes()) {
+                    ++slot_votes[slot][mapped != 0 ? 1 : 0];
+                }
+                ++template_records;
+            }};
+        Common::UniqueFunction<void, std::istream&, std::vector<FileEnvironment>> read_graphics{
+            [](std::istream&, std::vector<FileEnvironment>) {
+                throw std::ios_base::failure("Graphics pipeline in a compute record");
+            }};
+        try {
+            VideoCommon::ReadPipelinePayload(record->payload, read_compute, read_graphics);
+        } catch (const std::exception&) {
+            // A damaged record gives no answers
+        }
+    }
+    Common::unordered_map<u64, u8> pointer_slots;
+    for (const auto& [slot, votes] : slot_votes) {
+        if (votes[0] != votes[1]) {
+            pointer_slots.emplace(slot, votes[1] > votes[0] ? u8{1} : u8{0});
+        }
+    }
+    GuessMissing guess{};
+    guess.storage_pointer_slots = &pointer_slots;
+    LOG_INFO(Render_Vulkan,
+             "COMPUTE PRECOMPILE: storage pointer answers for {} slots from {} compute records",
+             pointer_slots.size(), template_records);
+    const std::filesystem::path warm_file = ShaderWarm::ComputeWarmPath(title_id);
+    // The precache file of the compute programs comes from the inventory pass over the game files
+    // (BuildPredictInventory), which writes it with this switch on. Built again only when it is
+    // missing or of another cache or builder version; its marker then says whether this driver
+    // and build compiled it already.
+    if (const auto stale = ShaderWarm::WarmFilesStale(warm_file)) {
+        LOG_INFO(Render_Vulkan, "COMPUTE PRECOMPILE: precache file {}, reading the game files",
+                 *stale);
+        if (!ShaderWarm::EnsurePredictInventory() || ShaderWarm::WarmFilesStale(warm_file)) {
+            LOG_WARNING(Render_Vulkan, "COMPUTE PRECOMPILE: no precache file from the game files");
+            return;
+        }
+    }
+    // The same builds as the precache before the game starts (precache_shaders), whatever that
+    // setting says: each program translated with the guessed environment and compiled once, so
+    // the driver's cache (and the pipeline binaries) hold it.
+    PrecacheShaders(title_id, stop_loading, {}, &guess);
+    LOG_INFO(Render_Vulkan, "COMPUTE PRECOMPILE done in {:.1f} s",
+             std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count());
+}
+
 void PipelineCache::PrecacheShaders(u64 title_id, std::stop_token stop_loading,
-                                    const VideoCore::DiskResourceLoadCallback& callback) {
+                                    const VideoCore::DiskResourceLoadCallback& callback,
+                                    const GuessMissing* guess_override) {
     namespace ShaderWarm = VideoCommon::ShaderWarm;
     std::vector<PrecacheJob> jobs;
     std::atomic<size_t> no_layout{};
@@ -5687,19 +5800,47 @@ void PipelineCache::PrecacheShaders(u64 title_id, std::stop_token stop_loading,
                 job_keys.push_back(progress_key);
                 const u64 cpu_bytes = TranslationBytes(env.MemorySize());
                 jobs.push_back({
-                    .translate = [this, lookup, &no_layout,
+                    .translate = [this, lookup, &no_layout, guess_override,
                                   env = std::move(env)]() mutable -> Common::UniqueFunction<bool> {
                         static const GuessMissing guess{};
-                        env.SetGuessMissing(&guess);
+                        env.SetGuessMissing(guess_override != nullptr ? guess_override : &guess);
                         ShaderPools pools;
-                        auto pipeline =
-                            CreateComputePipeline(pools, lookup, env, nullptr, false).pipeline;
+                        t_compute_spirv_tag = "pre";
+                        SCOPE_EXIT {
+                            t_compute_spirv_tag = "run";
+                        };
+                        const auto translate_begin = std::chrono::steady_clock::now();
+                        auto entry = CreateComputePipeline(pools, lookup, env, nullptr, false);
+                        const bool log = ComputeSpirvLogFile() != nullptr;
+                        if (log) {
+                            const auto wg = env.WorkgroupSize();
+                            LogComputeLine(fmt::format(
+                                "preenv shader={:016x} ok={} translate_ms={:.1f} lm={} sm={} "
+                                "wg={},{},{} tb={} failure={}",
+                                lookup.key.unique_hash, entry.pipeline != nullptr,
+                                std::chrono::duration<double, std::milli>(
+                                    std::chrono::steady_clock::now() - translate_begin)
+                                    .count(),
+                                env.LocalMemorySize(), env.SharedMemorySize(), wg[0], wg[1],
+                                wg[2], env.TextureBoundBuffer(), entry.failure));
+                        }
+                        auto pipeline = std::move(entry.pipeline);
                         if (!pipeline) {
                             no_layout += env.LacksLocalMemoryLayout() ? 1 : 0;
                             return {};
                         }
-                        return [pipeline = std::move(pipeline)] {
+                        return [pipeline = std::move(pipeline), log,
+                                hash = lookup.key.unique_hash] {
+                            const auto build_begin = std::chrono::steady_clock::now();
                             pipeline->Build();
+                            if (log) {
+                                LogComputeLine(fmt::format(
+                                    "prebuild shader={:016x} bound={} driver_ms={:.1f}", hash,
+                                    pipeline->IsBound(),
+                                    std::chrono::duration<double, std::milli>(
+                                        std::chrono::steady_clock::now() - build_begin)
+                                        .count()));
+                            }
                             return pipeline->IsBound();
                         };
                     },
@@ -7356,6 +7497,14 @@ ComputePipelineCacheEntry PipelineCache::CreateComputePipeline(const ComputePipe
     const auto lookup = DispatchLookupKey(key);
     auto entry{CreateComputePipeline(pools, lookup, env, nullptr, true, std::move(emit_pools))};
     entry.dispatch_key = lookup;
+    if (ComputeSpirvLogFile() != nullptr) {
+        LogComputeLine(fmt::format("runenv shader={:016x} ok={} translate_ms={:.1f} {}",
+                                   key.unique_hash, entry.pipeline != nullptr,
+                                   std::chrono::duration<double, std::milli>(
+                                       std::chrono::steady_clock::now() - begin)
+                                       .count(),
+                                   env.DescribeReads()));
+    }
     if (const char* directory = std::getenv("EDEN_NX2_SHADER_DUMP");
         directory && !entry.pipeline && env.CanBeSerialized()) {
         const auto path = std::filesystem::path{directory} /
@@ -7465,6 +7614,12 @@ ComputePipelineCacheEntry PipelineCache::CreateComputePipeline(
             job.reset();
             ReturnPools(std::move(completed_pools));
             AddRuntimeSpirvTime(2, begin);
+            if (ComputeSpirvLogFile() != nullptr) {
+                LogComputeLine(fmt::format("runemit shader={:016x} emit_ms={:.1f}", shader_hash,
+                                           std::chrono::duration<double, std::milli>(
+                                               std::chrono::steady_clock::now() - begin)
+                                               .count()));
+            }
             return module;
         };
         pipeline = std::make_unique<ComputePipeline>(

@@ -92,7 +92,23 @@ struct Record {
     Bytes control;
     /// Program of the container the record belongs to (local to one parse), see ShaderRecord
     u32 group{};
+    /// See ShaderRecord::allocation
+    Bytes allocation{};
 };
+
+/// ShaderRecord::allocation of a compute program whose code starts at `code_offset` in
+/// `buffer`: the allocation its control section declares (+68), when the buffer holds it.
+Bytes ComputeAllocation(Bytes buffer, u64 code_offset, Bytes control) {
+    if (control.size() < 72 || !IsControlMagic(control)) {
+        return {};
+    }
+    const u64 size = Le<u32>(control, 68);
+    if (size == 0 || size > MaxAllocation || code_offset > buffer.size() ||
+        size > buffer.size() - code_offset) {
+        return {};
+    }
+    return buffer.subspan(static_cast<size_t>(code_offset), static_cast<size_t>(size));
+}
 
 // ---------------------------------------------------------------------------------------------
 // Decompressors
@@ -498,7 +514,10 @@ std::vector<Record> ParseBnsh(Bytes data) {
                     throw ArchiveError("BNSH graphics stage disagrees with native header");
                 }
             }
-            result.push_back({stage, code, control, variation});
+            result.push_back({stage, code, control, variation,
+                              stage == ProgramStage::Compute
+                                  ? ComputeAllocation(data, code_offset, control)
+                                  : Bytes{}});
         }
     }
     return result;
@@ -582,7 +601,9 @@ std::vector<Record> ParseCgsb(Bytes data) {
                                                          ProgramStage::Mesh};
             const auto code = Extent(data, code_offset, code_size);
             const auto control = Extent(data, control_offset, control_size);
-            result.push_back({stages[shader_stage - 5], code, control, index});
+            result.push_back({stages[shader_stage - 5], code, control, index,
+                              shader_stage == 5 ? ComputeAllocation(data, code_offset, control)
+                                                : Bytes{}});
         } else {
             const auto code = Extent(data, code_offset, code_size);
             const auto control = Extent(data, control_offset, control_size);
@@ -641,7 +662,8 @@ std::vector<Record> ParseShn(Bytes data, std::vector<u8>& metadata, std::vector<
             const auto payload = Extent(pool, code_offset, code_size);
             const auto control = Extent(meta, control_offset, control_size);
             if (index == 2) {
-                result.push_back({ProgramStage::Compute, payload, control, variation});
+                result.push_back({ProgramStage::Compute, payload, control, variation,
+                                  ComputeAllocation(pool, code_offset, control)});
             } else if (index < 2) {
                 auto item = GraphicsRecord(payload, control);
                 if (item.stage != (index == 0 ? ProgramStage::Vertex : ProgramStage::Fragment)) {
@@ -758,7 +780,8 @@ std::vector<Record> ParseBahs(Bytes data) {
             }
             records.push_back({info->stage, code, control, own_group});
         } else if (info->stage == ProgramStage::Compute) {
-            records.push_back({info->stage, code, control, own_group});
+            records.push_back({info->stage, code, control, own_group,
+                               ComputeAllocation(data, code_offset, control)});
         } else {
             auto item = GraphicsRecord(code, control);
             if (item.stage != info->stage) {
@@ -824,7 +847,8 @@ struct Walker {
         }
         const u64 base = NextRecordGroups(groups);
         for (const auto& record : records) {
-            on_record(ShaderRecord{record.stage, record.code, record.control, base + record.group});
+            on_record(ShaderRecord{record.stage, record.code, record.control, base + record.group,
+                                   record.allocation});
         }
     }
 
@@ -1095,7 +1119,9 @@ void FindBarePrograms(std::span<const u8> data,
         if (!stage) {
             continue;
         }
-        on_record({*stage, code, control, NextRecordGroups(1)});
+        on_record({*stage, code, control, NextRecordGroups(1),
+                   *stage == ProgramStage::Compute ? ComputeAllocation(data, base + own, control)
+                                                   : Bytes{}});
         it = data.begin() + static_cast<std::ptrdiff_t>(base + own + code_size);
     }
 }

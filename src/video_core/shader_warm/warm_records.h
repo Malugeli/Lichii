@@ -24,8 +24,9 @@ constexpr u32 WarmCacheVersion = VideoCommon::VulkanPipelineCacheVersion;
 /// What the builder finds in the game files, recorded in the precache's count file. A file built by
 /// an older builder is built again at launch (WarmFilesStale). 2: Mario Kart World's .esetb
 /// effects. 3: .ptcl particle effects (Fire Emblem). 4: bare programs in the zstd frames of asset
-/// packs (Kirby Air Riders).
-constexpr u32 WarmBuilderVersion = 4;
+/// packs (Kirby Air Riders). 5: compute programs' own constants (constant buffer 1) from their
+/// code allocation (EDEN_NX2_COMPUTE_PRECOMPILE).
+constexpr u32 WarmBuilderVersion = 5;
 
 using ComputeKey = std::array<u8, 24>;
 
@@ -77,7 +78,9 @@ struct ComputeControl {
 std::optional<ComputeControl> ReadComputeControl(std::span<const u8> control);
 
 /// One compute entry (env count, env, code, compute trailer, key); `key` gets the 24-byte key.
+/// `bank1` (EDEN_NX2_COMPUTE_PRECOMPILE): the program's own constants (ShaderRecord::allocation
+/// from the instruction allocation on), recorded as constant buffer 1 values.
 std::vector<u8> ComputeEntry(const LoweredCode& lowered, const ComputeControl& control,
-                             ComputeKey& key);
+                             ComputeKey& key, std::span<const u8> bank1 = {});
 
 } // namespace VideoCommon::ShaderWarm
