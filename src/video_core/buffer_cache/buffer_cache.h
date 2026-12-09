@@ -157,6 +157,15 @@ void BufferCache<P>::TickFrame() {
         }
         geometry_stats = {};
     }
+    if (BindSyncStats& stats = bind_sync_stats; frame_tick % 600 == 0 && stats.syncs != 0) {
+        if (Nx2Profile::Enabled() || bind_sync_verify) {
+            LOG_INFO(HW_GPU,
+                     "Bind upload scans in 600 frames (EDEN_NX2_BIND_SYNC_KEEP): {} of {} "
+                     "skipped, {} verified, {} verify mismatches (must be 0)",
+                     stats.skipped, stats.syncs, stats.verified, stats.mismatches);
+        }
+        stats = {.mismatches = stats.mismatches};
+    }
     if (frame_tick % 600 == 0) {
         UniformKeep& keep = uniform_keep;
         UniformKeepWays& ways = uniform_keep_ways;
@@ -2277,9 +2286,11 @@ template <class P>
 void BufferCache<P>::BindHostStageBuffers(size_t stage) {
     BindHostGraphicsUniformBuffers(stage);
     if (channel_state->enabled_storage_buffers[stage] != 0) {
+        const Nx2Profile::Scope scope{Nx2Profile::Zone::BindStorage};
         BindHostGraphicsStorageBuffers(stage);
     }
     if (channel_state->enabled_texture_buffers[stage] != 0) {
+        const Nx2Profile::Scope scope{Nx2Profile::Zone::BindTexel};
         BindHostGraphicsTextureBuffers(stage);
     }
 }
@@ -3365,6 +3376,7 @@ void BufferCache<P>::BindHostGraphicsUniformBuffer(size_t stage, u32 index, u32 
         }
     }
     if (use_fast_buffer) {
+        const Nx2Profile::Scope scope{Nx2Profile::Zone::BindUniformStream};
         if constexpr (IS_OPENGL) {
             if (runtime.HasFastBufferSubData()) {
                 // Fast path for Nvidia
@@ -3414,14 +3426,15 @@ void BufferCache<P>::BindHostGraphicsUniformBuffer(size_t stage, u32 index, u32 
         return;
     }
     // Classic cached path
+    const Nx2Profile::Scope scope{Nx2Profile::Zone::BindUniformSync};
     Buffer& buffer = slot_buffers[binding.buffer_id];
     if (verify_kept && uniform_keep.mismatches++ < 16) {
         LOG_ERROR(HW_GPU,
                   "Uniform keep verify: stage {} slot {} at {:#x}+{:#x} is no longer streamed",
                   stage, index, device_addr, size);
     }
-    if (SynchronizeBuffer(buffer, device_addr, size,
-                          Tegra::Nx2ListIndirect::OwedReader::GraphicsUniform)) {
+    if (SynchronizeBindBuffer(stage, index, false, binding.buffer_id, device_addr, size,
+                              Tegra::Nx2ListIndirect::OwedReader::GraphicsUniform)) {
         ++channel_state->uniform_cache_hits[0];
     }
     // Skip binding if it's not needed and if the bound buffer is not the fast version
@@ -3573,7 +3586,7 @@ void BufferCache<P>::BindHostGraphicsStorageBuffers(size_t stage) {
         Buffer& buffer = slot_buffers[binding.buffer_id];
         TouchBuffer(buffer, binding.buffer_id);
         const u32 size = binding.size;
-        SynchronizeBuffer(buffer, binding.device_addr, size);
+        SynchronizeBindBuffer(stage, index, true, binding.buffer_id, binding.device_addr, size);
 
         const u32 offset = buffer.Offset(binding.device_addr);
         buffer.MarkUsage(offset, size);
@@ -4999,6 +5012,49 @@ void BufferCache<P>::SynchronizeGeometryBuffer(u32 slot, BufferId buffer_id, DAd
         .deletions = buffer_deletions,
     };
     memory_tracker.WatchSynchronized(slot, device_addr, size);
+}
+
+template <class P>
+bool BufferCache<P>::SynchronizeBindBuffer(size_t stage, u32 index, bool storage,
+                                           BufferId buffer_id, DAddr device_addr, u32 size,
+                                           Tegra::Nx2ListIndirect::OwedReader reader) {
+    Buffer& buffer = slot_buffers[buffer_id];
+    const u32 stage_slot = stage == 0 ? 0U : stage == 4 ? 1U : 2U;
+    const u32 per_stage = storage ? BindSyncStorageSlots : BindSyncUniformSlots;
+    if (!bind_sync_keep || stage_slot > 1 || index >= per_stage) {
+        return SynchronizeBuffer(buffer, device_addr, size, reader);
+    }
+    const u32 sync_index =
+        (storage ? 0U : 2 * BindSyncStorageSlots) + stage_slot * per_stage + index;
+    const u32 slot = FirstBindSyncSlot + sync_index;
+    GeometrySync& sync = bind_syncs[sync_index];
+    ++bind_sync_stats.syncs;
+    // SynchronizeBuffer also patches owed list words over the range: those scan every time.
+    if (memory_tracker.IsSynchronized(slot) && sync.buffer_id == buffer_id &&
+        sync.device_addr == device_addr && sync.size == size &&
+        sync.deletions == buffer_deletions && !Nx2Owes(device_addr, size)) {
+        ++bind_sync_stats.skipped;
+        if (bind_sync_verify) {
+            ++bind_sync_stats.verified;
+            if (!SynchronizeBuffer(buffer, device_addr, size, reader) &&
+                bind_sync_stats.mismatches++ < 16) {
+                LOG_ERROR(HW_GPU,
+                          "Bind sync keep verify: stage {} {} slot {} at {:#x}+{:#x} uploaded "
+                          "after its scan was skipped",
+                          stage, storage ? "storage" : "uniform", index, device_addr, size);
+            }
+        }
+        return true;
+    }
+    const bool uploaded_nothing = SynchronizeBuffer(buffer, device_addr, size, reader);
+    sync = GeometrySync{
+        .buffer_id = buffer_id,
+        .device_addr = device_addr,
+        .size = size,
+        .deletions = buffer_deletions,
+    };
+    memory_tracker.WatchSynchronized(slot, device_addr, size);
+    return uploaded_nothing;
 }
 
 template <class P>

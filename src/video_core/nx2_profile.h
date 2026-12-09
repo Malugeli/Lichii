@@ -78,6 +78,11 @@ enum class Zone : u32 {
     ComputeImages,        ///< A dispatch's texture handles, image views and texture buffers
     ComputeBuffers,       ///< A dispatch's buffer lookups, uploads, write marks and binds
     ComputeDownloads,     ///< Early read downloads recorded right behind a dispatch
+    // Parts of bind stage buffers (its own time is what is left: uniform keeps and checks)
+    BindUniformStream,    ///< Small uniform buffers compared and copied into the stream
+    BindUniformSync,      ///< Larger or GPU-written uniform buffers: upload scan and bind
+    BindStorage,          ///< Storage buffers: upload scan, write marks and binds
+    BindTexel,            ///< Texture buffers: upload scan, write marks and binds
     Count,
 };
 
@@ -93,7 +98,8 @@ inline constexpr std::array<const char*, static_cast<size_t>(Zone::Count)> zone_
     "compute pipeline miss", "pipeline wait", "shader capture", "texture cache", "GPU wait",
     "present", "worker idle",
     "present wait", "queue submit", "compute storage", "compute images", "compute buffers",
-    "compute downloads",
+    "compute downloads", "bind uniform stream", "bind uniform sync", "bind storage",
+    "bind texel",
 };
 
 static_assert(static_cast<size_t>(Zone::Count) <= StutterTrace::ZoneSlots);
@@ -124,6 +130,10 @@ inline constexpr auto stutter_categories = [] {
     set(Zone::TextureBuffers, Category::BufferCache);
     set(Zone::UpdateBuffers, Category::BufferCache);
     set(Zone::BindStageBuffers, Category::BufferCache);
+    set(Zone::BindUniformStream, Category::BufferCache);
+    set(Zone::BindUniformSync, Category::BufferCache);
+    set(Zone::BindStorage, Category::BufferCache);
+    set(Zone::BindTexel, Category::BufferCache);
     set(Zone::Fence, Category::QueryFence);
     set(Zone::ListSubmitWait, Category::QueryFence);
     set(Zone::ListGpuWait, Category::QueryFence);

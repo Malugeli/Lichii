@@ -837,6 +837,15 @@ private:
         Buffer& buffer, DAddr device_addr, u32 size,
         Tegra::Nx2ListIndirect::OwedReader reader = Tegra::Nx2ListIndirect::OwedReader::Bind);
 
+    /// EDEN_NX2_BIND_SYNC_KEEP=1: SynchronizeBuffer for a storage or larger uniform buffer binding
+    /// of the vertex or fragment stage, skipped as SynchronizeGeometryBuffer skips it: while the
+    /// tracker watches the range the last scan cleared (no CPU mark or cached write flush reached
+    /// its pages since), the same buffer, range and deletion count, and no owed list words in it.
+    /// Returns what SynchronizeBuffer returns (true: nothing uploaded).
+    bool SynchronizeBindBuffer(
+        size_t stage, u32 index, bool storage, BufferId buffer_id, DAddr device_addr, u32 size,
+        Tegra::Nx2ListIndirect::OwedReader reader = Tegra::Nx2ListIndirect::OwedReader::Bind);
+
     bool UploadModifiedMemory(Buffer& buffer, DAddr device_addr, u32 size);
 
     /// The host GPU reads [device_addr, +size) for `reader` from `handle` at `offset`, filled
@@ -1050,6 +1059,31 @@ private:
         u64 deletions{};
     };
     std::array<GeometrySync, NUM_VERTEX_BUFFERS + 1> geometry_syncs{};
+    /// SynchronizeBindBuffer: tracker watch slots after the geometry ones (vertex buffers and the
+    /// index buffer take 0-32): 8 storage buffers each of the vertex and fragment stage, then 7
+    /// uniform buffers each.
+    static constexpr u32 FirstBindSyncSlot = NUM_VERTEX_BUFFERS + 1;
+    static constexpr u32 BindSyncStorageSlots = 8;
+    static constexpr u32 BindSyncUniformSlots = 7;
+    static constexpr u32 NumBindSyncSlots = 2 * (BindSyncStorageSlots + BindSyncUniformSlots);
+    static_assert(FirstBindSyncSlot + NumBindSyncSlots <= 64);
+    std::array<GeometrySync, NumBindSyncSlots> bind_syncs{};
+    struct BindSyncStats {
+        u64 syncs{};
+        u64 skipped{};
+        u64 verified{};
+        u64 mismatches{};
+    } bind_sync_stats;
+    /// EDEN_NX2_BIND_SYNC_KEEP_VERIFY=1: every skipped scan runs anyway and counts the ones that
+    /// uploaded (must be 0). Turns the skip on too.
+    const bool bind_sync_verify = [] {
+        const char* const value = std::getenv("EDEN_NX2_BIND_SYNC_KEEP_VERIFY");
+        return value != nullptr && value[0] == '1';
+    }();
+    const bool bind_sync_keep = [this] {
+        const char* const value = std::getenv("EDEN_NX2_BIND_SYNC_KEEP");
+        return bind_sync_verify || (value != nullptr && value[0] == '1');
+    }();
     /// The buffer a binding slot last touched in the LRU, and in which frame (TouchBufferOnce).
     struct TouchMemo {
         u64 frame{~u64{0}};
