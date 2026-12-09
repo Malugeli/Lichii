@@ -348,6 +348,11 @@ struct Info {
     bool uses_sampled_1d{};
     bool uses_sparse_residency{};
     bool uses_demote_to_helper_invocation{};
+    /// A fragment program whose demote stays a demote on a driver that writes demoted
+    /// invocations' colours in pipelines linked from libraries without link-time optimization
+    /// (Profile::has_broken_demote_in_pipeline_libraries; see DeferredDemoteBlocker): its
+    /// pipelines are built whole, never fast-linked. Set by the pipeline cache before emission.
+    bool demote_needs_whole_pipeline{};
     bool uses_subgroup_vote{};
     /// Set when a barrier in divergent control flow lost its execution barrier, see
     /// ConditionalBarrierPass.

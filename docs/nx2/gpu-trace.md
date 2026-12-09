@@ -11,7 +11,7 @@ Use synthetic traces for public examples and tests.
 ## Replay
 
 ```sh
-eden-cli --replay <trace> --out <dir> [--frames N] [--device N]
+eden-cli --replay <trace> --out <dir> [--frames N] [--device N] [--async-shaders on|off]
 ```
 
 The replay needs no game, no window and no keys. It brings up the GPU on a bare `Core::System` (`System::InitializeForGpuReplay`: kernel, Host1x and the GPU, no process, audio or services), restores the snapshot and feeds the records through the GPU in order. It writes per present:
@@ -33,6 +33,7 @@ A recording starts at the GPU thread's next command boundary where no channel wa
 
 - the debug server: `trace_record` `{seconds?, presents?, path?}` (default 3 s, into the dump directory), `trace_stop`, `trace_status`;
 - or `EDEN_NX2_GPU_TRACE=<dir>`: touching `<dir>/record.now` starts `<dir>/trace-<time>.lxtrace` (`EDEN_NX2_GPU_TRACE_PRESENTS=<n>` sets the length).
+- or, with `EDEN_NX2_GPU_TRACE=<dir>`, `EDEN_NX2_GPU_TRACE_AT_PRESENT=<n>`: the recording starts once at guest present n (a TAS harness script's line n-1), so two runs of one script record the same frames.
 
 What happens (`video_core/gpu_trace/recorder.cpp`):
 

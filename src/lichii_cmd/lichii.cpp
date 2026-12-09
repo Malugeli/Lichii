@@ -490,7 +490,7 @@ static bool BuildWarm(Core::System& system, int argc, char** argv) {
 
 /// GPU trace replay (docs/nx2/gpu-trace.md):
 ///   eden-cli --replay <trace> --out <dir> [--frames N] [--device N] [--gpu-accuracy low|high]
-///                     [--render-thread on|off]
+///                     [--render-thread on|off] [--async-shaders on|off]
 ///                     [--record <trace> --record-from <present> --record-presents N]
 ///   eden-cli --gpu-trace-sample <trace>: writes the synthetic trace.
 ///   eden-cli --gpu-trace-sample-draws <trace>: writes the synthetic trace of 3D draws.
@@ -533,6 +533,10 @@ static bool ReplayGpuTrace(Core::System& system, int argc, char** argv) {
                                                        : Settings::GpuAccuracy::High);
         } else if (argument == "--render-thread" && has_value) {
             Settings::values.render_thread.SetValue(std::string_view{argv[++i]} != "off");
+        } else if (argument == "--async-shaders" && has_value) {
+            // off: every draw and dispatch waits for its pipeline (a frame never misses one)
+            Settings::values.use_asynchronous_shaders.SetValue(std::string_view{argv[++i]} !=
+                                                               "off");
         } else if (options.trace.empty()) {
             options.trace = Common::FS::ToU8String(argv[i]);
         } else {
@@ -542,7 +546,8 @@ static bool ReplayGpuTrace(Core::System& system, int argc, char** argv) {
     }
     if (options.trace.empty() || options.out.empty()) {
         fmt::print(stderr, "usage: --replay <trace> --out <dir> [--frames N] [--device N] "
-                           "[--gpu-accuracy low|high] [--render-thread on|off]\n");
+                           "[--gpu-accuracy low|high] [--render-thread on|off] "
+                           "[--async-shaders on|off]\n");
         return false;
     }
     std::string error;

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -389,15 +390,32 @@ bool Snapshot(Recorder& r, Core::System& system) {
 }
 
 void CheckFileTrigger(Recorder& r) {
-    const auto now = Clock::now();
-    if (now - r.last_file_check < std::chrono::seconds{1}) {
-        return;
-    }
-    r.last_file_check = now;
+    // EDEN_NX2_GPU_TRACE_AT_PRESENT=<n>: the recording also starts once, at the first command
+    // boundary from guest present n on (the TAS harness's line n-1), so that two runs of one
+    // script record the same frames without anyone touching record.now
+    static const u64 at_present = [] {
+        const char* const value = std::getenv("EDEN_NX2_GPU_TRACE_AT_PRESENT");
+        return value != nullptr ? std::strtoull(value, nullptr, 10) : 0;
+    }();
+    static bool at_present_done = false;
+    const bool present_reached =
+        at_present != 0 && !at_present_done &&
+        Core::g_nx2_present_count.load(std::memory_order_relaxed) >= at_present;
     const std::filesystem::path directory{std::getenv("EDEN_NX2_GPU_TRACE")};
-    std::error_code error;
-    if (!std::filesystem::remove(directory / "record.now", error)) {
-        return;
+    if (present_reached) {
+        at_present_done = true;
+        LOG_INFO(HW_GPU, "GPU trace: guest present {} reached, recording",
+                 Core::g_nx2_present_count.load(std::memory_order_relaxed));
+    } else {
+        const auto now = Clock::now();
+        if (now - r.last_file_check < std::chrono::seconds{1}) {
+            return;
+        }
+        r.last_file_check = now;
+        std::error_code error;
+        if (!std::filesystem::remove(directory / "record.now", error)) {
+            return;
+        }
     }
     RecordOptions options;
     options.path = directory / fmt::format("trace-{}.lxtrace",

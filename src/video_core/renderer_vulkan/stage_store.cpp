@@ -18,7 +18,7 @@ namespace {
 
 constexpr std::array<char, 8> FileMagic{'L', 'X', 'S', 'T', 'A', 'G', 'E', 'S'};
 constexpr std::array<char, 8> IndexMagic{'L', 'X', 'S', 'T', 'I', 'D', 'X', '1'};
-constexpr u32 FileVersion = 1;
+constexpr u32 FileVersion = 2;
 /// A larger entry is taken for a damaged size
 constexpr u32 MaxEntryBytes = 64u << 20;
 
@@ -381,6 +381,7 @@ void InfoFields(Ar& ar, Shader::Info& info) {
     Field(ar, info.uses_sampled_1d);
     Field(ar, info.uses_sparse_residency);
     Field(ar, info.uses_demote_to_helper_invocation);
+    Field(ar, info.demote_needs_whole_pipeline);
     Field(ar, info.uses_subgroup_vote);
     Field(ar, info.demoted_conditional_barrier);
     Field(ar, info.orders_warp_shared_memory);

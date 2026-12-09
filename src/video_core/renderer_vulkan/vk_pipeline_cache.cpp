@@ -7503,6 +7503,17 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
                 storage_buffers + auxiliary_buffers, auxiliary_buffers, set_limit);
         }
     }
+    // A pixel program whose demote can't wait for its epilogue keeps its pipelines whole: a
+    // fast link would draw its demoted invocations on such a driver
+    if (const size_t pixel = static_cast<size_t>(Maxwell::ShaderType::Pixel);
+        key.unique_hashes[pixel] != 0 && programs[pixel].stage == Shader::Stage::Fragment) {
+        Shader::IR::Program& fragment = programs[pixel];
+        fragment.info.demote_needs_whole_pipeline =
+            fragment.info.uses_demote_to_helper_invocation &&
+            profile.has_broken_demote_in_pipeline_libraries &&
+            profile.support_demote_to_helper_invocation &&
+            Shader::Backend::SPIRV::DeferredDemoteBlocker(profile, fragment) != nullptr;
+    }
     // Stage store capture: a vertex + pixel pipeline as translated, before emission
     StageStore::Capture* const stage_capture =
         t_stage_capture != nullptr && t_predict == nullptr && layer_source_program == nullptr &&

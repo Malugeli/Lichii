@@ -3260,8 +3260,14 @@ void GraphicsPipeline::RecordBinding(const PreparedBinding& binding,
     }
     const bool is_rescaling = binding.is_rescaling;
     const bool update_rescaling{scheduler.UpdateRescaling(is_rescaling, IsMeshPipeline())};
-    const bool bind_pipeline = binding.bind_pipeline ? *binding.bind_pipeline
-                                                     : scheduler.UpdateGraphicsPipeline(this);
+    bool bind_pipeline = binding.bind_pipeline ? *binding.bind_pipeline
+                                               : scheduler.UpdateGraphicsPipeline(this);
+    // A replacement finished while this pipeline stayed bound: bind it now, not at the next
+    // pipeline change
+    if (!bind_pipeline && replaced_unbound.load(std::memory_order_relaxed) &&
+        replaced_unbound.exchange(false, std::memory_order_acq_rel)) {
+        bind_pipeline = true;
+    }
     if (bind_pipeline && replace_pending.load(std::memory_order_relaxed)) {
         // EDEN_NX2_FAST_LINK_REPLACE_POLICY frames=N: count the frames this pipeline is bound in
         const u64 frame = FastLinkReplace::frame.load(std::memory_order_relaxed);
@@ -3947,6 +3953,7 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, Common::ThreadWork
                      : logical.CreateGraphicsPipeline(pipeline_ci, *pipeline_cache);
         replaced_pipeline = std::move(whole);
         replaced_handle.store(*replaced_pipeline, std::memory_order_release);
+        replaced_unbound.store(true, std::memory_order_release);
         TracePipelineBuild("END", "graphics", key.Hash(), key.unique_hashes, unoptimized,
                            std::chrono::duration<double, std::milli>(
                                std::chrono::steady_clock::now() - trace_begin)
@@ -4099,7 +4106,19 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, Common::ThreadWork
     // EDEN_NX2_FAST_LINK_REPLACE: stored binaries (a replacement of an earlier session) first
     bool stored_binaries = false;
     const auto session_begin = std::chrono::steady_clock::now();
-    if (fragment_workers && (!binaries || fast_link_runtime) && !mesh_emulation &&
+    // A pixel program that demotes without the epilogue kill would draw its demoted invocations
+    // in a fast-linked pipeline on this driver (Info::demote_needs_whole_pipeline)
+    const bool demote_whole = stage_infos[NUM_STAGES - 1].demote_needs_whole_pipeline;
+    if (demote_whole && fragment_workers && fast_link_stages) {
+        static std::atomic<u32> kept_whole{};
+        if (const u32 count = ++kept_whole; count <= 16 || count % 100 == 0) {
+            LOG_INFO(Render_Vulkan,
+                     "Fast link: pipeline {:016x} built whole, its pixel program demotes without "
+                     "the epilogue kill ({} so far)",
+                     key.Hash(), count);
+        }
+    }
+    if (fragment_workers && (!binaries || fast_link_runtime) && !mesh_emulation && !demote_whole &&
         key.state.xfb_enabled == 0 &&
         (!rasterization_ci.rasterizerDiscardEnable || key.state.extended_dynamic_state_2) &&
         fast_link_stages && !FastLinkReplace::Skipped(key.Hash(), key.unique_hashes, is_mesh) &&

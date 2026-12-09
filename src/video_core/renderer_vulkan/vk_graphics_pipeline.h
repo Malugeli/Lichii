@@ -744,6 +744,8 @@ private:
     VkRenderPass replacement_render_pass{};
     vk::Pipeline replaced_pipeline;
     std::atomic<VkPipeline> replaced_handle{VK_NULL_HANDLE};
+    /// Set with replaced_handle: the next draw binds it even if this pipeline is still bound
+    std::atomic<bool> replaced_unbound{};
     /// EDEN_NX2_FAST_LINK_REPLACE_POLICY frames=N: the replacement is queued once the pipeline
     /// was bound in N different frames (replace_pending set by the fast link)
     std::atomic<bool> replace_pending{};
