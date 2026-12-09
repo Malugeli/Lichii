@@ -1846,16 +1846,19 @@ thread_local StageStore::Capture* t_stage_capture{};
 /// pipeline, then a summary every 128 lookups)
 struct StageStoreCounts {
     enum Outcome : size_t { Hit, NotStored, ReadsDiffer, ReadsFailed, StateDiffers, SetLimit,
-                            Same, Differs, Count };
+                            NotStorable, Same, Differs, Count };
     static constexpr std::array<const char*, Count> Names{
         "hit", "not stored", "reads differ", "reads failed", "state differs",
-        "storage buffer set limit", "verified same", "verified different"};
+        "storage buffer set limit", "not storable", "verified same", "verified different"};
     std::array<std::atomic<u32>, Count> count{};
     std::atomic<u32> lookups{};
 
     void Add(Outcome outcome, u64 pipeline_hash, std::string_view detail = {}) {
         const u32 n = ++count[outcome];
-        if (n <= 16) {
+        // Every miss is listed (with its programs and reason) up to 1024: the hitch log names the
+        // pipelines that waited, and this tells why the store did not have them
+        const bool miss = outcome != Hit && outcome != Same;
+        if (n <= (miss ? 1024U : 16U)) {
             LOG_INFO(Render_Vulkan, "STAGE STORE {} pipeline={:016x}{}{}", Names[outcome],
                      pipeline_hash, detail.empty() ? "" : " ", detail);
         }
@@ -3459,6 +3462,12 @@ void PipelineCache::GraphicsPrecompile(
     const char* const mesh_states_env = std::getenv("EDEN_NX2_PRECOMPILE_MESH_STATES");
     const bool mesh_states_from_files =
         mesh_states_env != nullptr && std::string_view{mesh_states_env} == "files";
+    // EDEN_NX2_PRECOMPILE_RECORDED_READS (on; =0 off): a game-file program some record has reads
+    // what the records answered for it (constant buffer words, texture types and formats,
+    // storage pointers) and guesses only the rest, so its SPIR-V is the one the game's draws give
+    const char* const recorded_reads_env = std::getenv("EDEN_NX2_PRECOMPILE_RECORDED_READS");
+    const bool recorded_reads =
+        recorded_reads_env == nullptr || std::string_view{recorded_reads_env} != "0";
     // EDEN_NX2_PRECOMPILE_PHASES: build only these library classes, one pass over the units per
     // phase, the driver cache files' sizes logged after each (round 11 size breakdown).
     const char* const phases_env = std::getenv("EDEN_NX2_PRECOMPILE_PHASES");
@@ -3481,6 +3490,7 @@ void PipelineCache::GraphicsPrecompile(
         variants_text) + (pre_layout ? "pre_layout=1\n" : "") +
         (std::getenv("EDEN_NX2_PRECOMPILE_TRAIN_ONLY") != nullptr ? "train_only=1\n" : "") +
         (mesh_states_from_files ? "mesh_states=files\n" : "") +
+        (recorded_reads ? "recorded_reads=1\n" : "") +
         (phases_env != nullptr ? fmt::format("phases={}\n", phases_env) : std::string{});
     // Driver cache-size guard (DriverCacheFiles; EDEN_NX2_DRIVER_CACHE_GUARD=0 turns it off): a
     // precompile whose driver cache file wrapped since counts as evicted and runs again.
@@ -3594,6 +3604,10 @@ void PipelineCache::GraphicsPrecompile(
     std::map<u32, size_t> viewport_states;
     std::unordered_map<u64, std::set<MeshState>> mesh_states;
     std::vector<ProgramTuple> recorded_tuples;
+    // EDEN_NX2_PRECOMPILE_RECORDED_READS: game-file program hash -> what its records answered
+    std::unordered_map<u64, FileEnvironment::RecordedAnswers> recorded_answers;
+    // EDEN_NX2_STAGE_STORE=write: the recorded vertex + pixel pipelines, stored first
+    std::vector<std::pair<const CacheV2::LogRecord*, GraphicsPipelineCacheKey>> storable_records;
     std::unordered_set<u64> seen;
     size_t mesh_unmapped{};
     /// EDEN_NX2_PRECOMPILE_MESH_DIAG: (task program or 0, mesh program, registers) as recorded
@@ -3644,9 +3658,15 @@ void PipelineCache::GraphicsPrecompile(
                     mesh_states[game_hash].insert(state);
                 }
             }
+            if (recorded_reads && game_hash != 0) {
+                stage_env.AddAnswersTo(recorded_answers[game_hash]);
+            }
             tuple[index] = game_hash;
         }
         recorded_tuples.push_back(tuple);
+        if (IsStorablePair(*key)) {
+            storable_records.emplace_back(record, *key);
+        }
         if (mesh && !envs.empty()) {
             const bool has_task = key->unique_hashes[3] != 0;
             const u64 mesh_program = has_task ? tuple[3] : tuple[1];
@@ -4231,6 +4251,105 @@ void PipelineCache::GraphicsPrecompile(
             }
         }
     };
+    // EDEN_NX2_STAGE_STORE=write: the recorded vertex + pixel pipelines first, read as the game
+    // drew them, with their own fixed state and the canonical variants the units store. The
+    // store tries a pair's read sets in the order written, so a draw like a recorded one finds
+    // the recorded reads before the units' guesses.
+    if (stage_writer && !stop.stop_requested()) {
+        const auto records_begin = std::chrono::steady_clock::now();
+        std::atomic<size_t> next_record{};
+        std::atomic<size_t> record_entries{};
+        std::atomic<size_t> record_failed{};
+        {
+            std::vector<std::jthread> workers;
+            for (size_t t = 0; t < thread_count; ++t) {
+                workers.emplace_back([&] {
+                    for (size_t item = next_record++;
+                         item < storable_records.size() && !stop.stop_requested();
+                         item = next_record++) {
+                        const auto& [record, record_key] = storable_records[item];
+                        std::vector<FileEnvironment> envs;
+                        try {
+                            ReadGraphicsEnvs(record->payload, envs);
+                        } catch (const std::exception&) {
+                            ++record_failed;
+                            continue;
+                        }
+                        if (envs.size() != 2) {
+                            ++record_failed;
+                            continue;
+                        }
+                        StageStore::RecordingEnvironment vertex_recorder{envs[0]};
+                        StageStore::RecordingEnvironment pixel_recorder{envs[1]};
+                        boost::container::static_vector<Shader::Environment*,
+                                                        Maxwell::MaxShaderProgram>
+                            env_ptrs;
+                        env_ptrs.push_back(&vertex_recorder);
+                        env_ptrs.push_back(&pixel_recorder);
+                        StageStore::Entry entry;
+                        // -1: the record's own state; then the canonical variants
+                        for (int variant = -1; variant < 5; ++variant) {
+                            if (variant >= 0 &&
+                                !compile_variants.contains(static_cast<u32>(variant))) {
+                                continue;
+                            }
+                            PrecompileCapture capture;
+                            capture.canonical = variant >= 0;
+                            capture.infer_attributes = variant == 1 || variant == 4;
+                            capture.early_z = variant == 2;
+                            capture.point_size = variant == 3;
+                            capture.convert_depth = variant == 4;
+                            StageStore::Capture stage_capture;
+                            std::unique_ptr<GraphicsPipeline> pipeline;
+                            try {
+                                ShaderPools pools;
+                                t_precompile = &capture;
+                                t_stage_capture = &stage_capture;
+                                SCOPE_EXIT {
+                                    t_precompile = nullptr;
+                                    t_stage_capture = nullptr;
+                                };
+                                pipeline = CreateGraphicsPipeline(pools, record_key,
+                                                                  MakeSpan(env_ptrs), nullptr,
+                                                                  false);
+                            } catch (const std::exception&) {
+                            }
+                            if (!pipeline || !stage_capture.has_skeletons ||
+                                !stage_capture.emitted[0] || !stage_capture.emitted[1]) {
+                                continue;
+                            }
+                            if (entry.variants.empty()) {
+                                entry.skeletons = std::move(stage_capture.skeletons);
+                            }
+                            const bool known = std::ranges::any_of(
+                                entry.variants, [&](const StageStore::Variant& v) {
+                                    return v.runtime_info == stage_capture.variant.runtime_info;
+                                });
+                            if (!known) {
+                                entry.variants.push_back(std::move(stage_capture.variant));
+                            }
+                        }
+                        if (entry.variants.empty()) {
+                            ++record_failed;
+                            continue;
+                        }
+                        entry.vertex = record_key.unique_hashes[1];
+                        entry.pixel = record_key.unique_hashes[5];
+                        entry.reads[0] = vertex_recorder.Log();
+                        entry.reads[1] = pixel_recorder.Log();
+                        stage_writer->Append(entry);
+                        ++record_entries;
+                    }
+                });
+            }
+        } // joins
+        LOG_INFO(Render_Vulkan,
+                 "STAGE STORE records: {} of {} recorded vertex + pixel pipelines stored ({} "
+                 "failed), {:.1f} s; the units' guessed read sets follow",
+                 record_entries.load(), storable_records.size(), record_failed.load(),
+                 std::chrono::duration<double>(std::chrono::steady_clock::now() - records_begin)
+                     .count());
+    }
     for (size_t phase = 0; phase < phases.size() && !stop.stop_requested() && !budget_full;
          ++phase) {
         const PrecompileClassSet& phase_classes = phases[phase];
@@ -4268,16 +4387,19 @@ void PipelineCache::GraphicsPrecompile(
                         }
                     }
                 };
+                // EDEN_NX2_STAGE_STORE=write: past the driver budget the first phase still
+                // translates every unit for the store (disk, not driver cache); it builds nothing
+                const bool store_past_budget = stage_writer != nullptr && phase == 0;
                 for (size_t item = next++; item < units.size() && !stop.stop_requested() &&
-                                           !phase_full && !budget_full;
+                                           !phase_full && (!budget_full || store_past_budget);
                      item = next++) {
-                    if (budget.enabled &&
+                    if (budget.enabled && !budget_full &&
                         item % (budget_left_hint.load(std::memory_order_relaxed) < (256ULL << 20)
                                     ? 8
                                     : 64) ==
                             0) {
                         budget_check(item);
-                        if (budget_full) {
+                        if (budget_full && !store_past_budget) {
                             break;
                         }
                     }
@@ -4344,6 +4466,10 @@ void PipelineCache::GraphicsPrecompile(
                                                           : texture_bound_default,
                             start_by_stage[static_cast<u32>(stage) & 15], viewport_default,
                             unit.state.registers, unit.state.header, tail, &guess);
+                        if (const auto answers = recorded_answers.find(h);
+                            answers != recorded_answers.end()) {
+                            env.AdoptAnswers(answers->second);
+                        }
                         key.unique_hashes[slot] =
                             (stage == Shader::Stage::Task || stage == Shader::Stage::Mesh)
                                 ? h ^ mesh_state_hash
@@ -4446,7 +4572,7 @@ void PipelineCache::GraphicsPrecompile(
                                 }
                                 shared.variant_spirv[variant].insert(h);
                             }
-                            if (compile && !dry) {
+                            if (compile && !dry && !budget_full) {
                                 // Classify each library the first time it is met, as an
                                 // unfiltered precompile would build it; build it when its class
                                 // is in this phase and it was not built yet.
@@ -4662,6 +4788,13 @@ void PipelineCache::GraphicsPrecompile(
                              : std::string{"every unit fitted"},
                  grown >> 20, left >> 20, limited_by, rank_units[0], rank_units[1],
                  rank_units[2], rank_units[3]);
+    }
+    if (DriverCacheFiles::Redirected() && totals.builds != 0 && DriverCacheFiles::Scan().empty()) {
+        LOG_WARNING(Render_Vulkan,
+                    "DRIVER CACHE: {} builds but no cache file in {}: the driver ignored "
+                    "AMD_VK_PIPELINE_CACHE_PATH (EDEN_NX2_DRIVER_CACHE_DIR)",
+                    totals.builds,
+                    Common::FS::PathToUTF8String(DriverCacheFiles::Directory()));
     }
     LOG_INFO(Render_Vulkan,
              "GRAPHICS PRECOMPILE DONE{} mode={} units={} (mesh units without recorded state {}) "
@@ -7165,68 +7298,108 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateStoredGraphicsPipeline(
     hit = false;
     const GraphicsPipelineCacheKey& key = graphics_key;
     const u64 hash = key.Hash();
-    std::optional<StageStore::Entry> entry =
+    const std::string programs_text =
+        fmt::format("s1:{:016x} s5:{:016x}", key.unique_hashes[1], key.unique_hashes[5]);
+    const std::vector<StageStore::Entry> entries =
         stage_store->Find(key.unique_hashes[1], key.unique_hashes[5]);
-    if (!entry) {
-        stage_store_counts.Add(StageStoreCounts::NotStored, hash);
+    if (entries.empty()) {
+        stage_store_counts.Add(StageStoreCounts::NotStored, hash, programs_text);
         return nullptr;
     }
-    // The live environments answer every read the precompile's translation made; the answers
-    // stay in them for this pipeline's record
-    try {
-        for (size_t stage = 0; stage < 2; ++stage) {
-            if (!entry->reads[stage].Replay(*envs[stage])) {
-                stage_store_counts.Add(StageStoreCounts::ReadsDiffer, hash,
-                                       stage == 0 ? "vertex" : "pixel");
+    // Each stored read set in turn (recorded draws first, then the precompile's guesses); the
+    // miss reported is the one that got furthest: reads, then the fixed state
+    StageStoreCounts::Outcome miss = StageStoreCounts::ReadsDiffer;
+    std::string miss_text;
+    const auto note_miss = [&](StageStoreCounts::Outcome outcome, std::string text) {
+        const auto rank = [](StageStoreCounts::Outcome o) {
+            return o == StageStoreCounts::StateDiffers  ? 2
+                   : o == StageStoreCounts::ReadsDiffer ? 1
+                                                        : 0;
+        };
+        if (miss_text.empty() || rank(outcome) > rank(miss)) {
+            miss = outcome;
+            miss_text = std::move(text);
+        }
+    };
+    const StageStore::Variant* match = nullptr;
+    std::array<Shader::IR::Program, Maxwell::MaxShaderProgram> programs;
+    Shader::Info vertex_info;
+    Shader::Info pixel_info;
+    for (size_t set = 0; set < entries.size() && match == nullptr; ++set) {
+        const StageStore::Entry& candidate = entries[set];
+        const std::string set_text = fmt::format("set {}/{}", set + 1, entries.size());
+        // The live environments answer every read the precompile's translation made; the
+        // answers stay in them for this pipeline's record
+        bool replayed = true;
+        try {
+            for (size_t stage = 0; stage < 2 && replayed; ++stage) {
+                std::string why;
+                if (!candidate.reads[stage].Replay(*envs[stage], &why)) {
+                    replayed = false;
+                    note_miss(StageStoreCounts::ReadsDiffer,
+                              fmt::format("{} {} {}: {}", programs_text,
+                                          stage == 0 ? "vertex" : "pixel", set_text, why));
+                }
+            }
+        } catch (const std::exception& e) {
+            replayed = false;
+            note_miss(StageStoreCounts::ReadsFailed,
+                      fmt::format("{} {}: {}", programs_text, set_text, e.what()));
+        }
+        if (!replayed) {
+            continue;
+        }
+        programs = {};
+        candidate.skeletons[0].FillProgram(programs[1]);
+        candidate.skeletons[1].FillProgram(programs[5]);
+        if (const u32 set_limit = host_info.max_descriptor_set_storage_buffers; set_limit != 0) {
+            const size_t storage_buffers =
+                Shader::NumDescriptors(programs[1].info.storage_buffers_descriptors) +
+                Shader::NumDescriptors(programs[5].info.storage_buffers_descriptors);
+            if (!FitsStorageBufferSetLimit(storage_buffers, 0, set_limit)) {
+                stage_store_counts.Add(StageStoreCounts::SetLimit, hash, programs_text);
                 return nullptr;
             }
         }
-    } catch (const std::exception& e) {
-        stage_store_counts.Add(StageStoreCounts::ReadsFailed, hash, e.what());
-        return nullptr;
-    }
-    std::array<Shader::IR::Program, Maxwell::MaxShaderProgram> programs;
-    entry->skeletons[0].FillProgram(programs[1]);
-    entry->skeletons[1].FillProgram(programs[5]);
-    if (const u32 set_limit = host_info.max_descriptor_set_storage_buffers; set_limit != 0) {
-        const size_t storage_buffers =
-            Shader::NumDescriptors(programs[1].info.storage_buffers_descriptors) +
-            Shader::NumDescriptors(programs[5].info.storage_buffers_descriptors);
-        if (!FitsStorageBufferSetLimit(storage_buffers, 0, set_limit)) {
-            stage_store_counts.Add(StageStoreCounts::SetLimit, hash);
-            return nullptr;
-        }
-    }
-    // This state's runtime info, made as CreateGraphicsPipeline makes it: the vertex stage's from
-    // the programs as translated, the pixel stage's after the vertex stage was emitted
-    const std::vector<u8> vertex_runtime =
-        StageStore::EncodeRuntimeInfo(MakeRuntimeInfo(programs, key, programs[1], nullptr, device));
-    const StageStore::Variant* match = nullptr;
-    Shader::Info vertex_info;
-    Shader::Info pixel_info;
-    try {
-        for (const StageStore::Variant& variant : entry->variants) {
-            if (variant.runtime_info[0] != vertex_runtime) {
-                continue;
+        // This state's runtime info, made as CreateGraphicsPipeline makes it: the vertex stage's
+        // from the programs as translated, the pixel stage's after the vertex stage was emitted
+        size_t vertex_matches = 0;
+        try {
+            const std::vector<u8> vertex_runtime = StageStore::EncodeRuntimeInfo(
+                MakeRuntimeInfo(programs, key, programs[1], nullptr, device));
+            for (const StageStore::Variant& variant : candidate.variants) {
+                if (variant.runtime_info[0] != vertex_runtime) {
+                    continue;
+                }
+                ++vertex_matches;
+                programs[1].info = StageStore::DecodeInfo(variant.final_info[0]);
+                const std::vector<u8> pixel_runtime = StageStore::EncodeRuntimeInfo(
+                    MakeRuntimeInfo(programs, key, programs[5], &programs[1], device));
+                if (variant.runtime_info[1] != pixel_runtime) {
+                    continue;
+                }
+                vertex_info = std::move(programs[1].info);
+                pixel_info = StageStore::DecodeInfo(variant.final_info[1]);
+                match = &variant;
+                break;
             }
-            programs[1].info = StageStore::DecodeInfo(variant.final_info[0]);
-            const std::vector<u8> pixel_runtime = StageStore::EncodeRuntimeInfo(
-                MakeRuntimeInfo(programs, key, programs[5], &programs[1], device));
-            if (variant.runtime_info[1] != pixel_runtime) {
-                continue;
-            }
-            vertex_info = std::move(programs[1].info);
-            pixel_info = StageStore::DecodeInfo(variant.final_info[1]);
-            match = &variant;
-            break;
+        } catch (const std::exception& e) {
+            note_miss(StageStoreCounts::ReadsFailed,
+                      fmt::format("{} {}: {}", programs_text, set_text, e.what()));
+            continue;
         }
-    } catch (const std::exception& e) {
-        stage_store_counts.Add(StageStoreCounts::ReadsFailed, hash, e.what());
-        return nullptr;
+        if (match == nullptr) {
+            // Which runtime info no stored variant has: the vertex stage's (attribute types,
+            // point size, depth range) or, with a vertex match, the pixel stage's (early Z,
+            // outputs)
+            note_miss(StageStoreCounts::StateDiffers,
+                      fmt::format("{} {}: {} variants, {} differs", programs_text, set_text,
+                                  candidate.variants.size(),
+                                  vertex_matches == 0 ? "vertex" : "pixel"));
+        }
     }
     if (match == nullptr) {
-        stage_store_counts.Add(StageStoreCounts::StateDiffers, hash,
-                               fmt::format("{} variants", entry->variants.size()));
+        stage_store_counts.Add(miss, hash, miss_text);
         return nullptr;
     }
     hit = true;
@@ -8169,12 +8342,24 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
     // EDEN_NX2_STAGE_STORE=use: the precompile's stages when they fit; verify: translated as
     // before and compared with what the store would have given
     const StageStore::Mode store_mode = stage_store ? StageStore::GetMode() : StageStore::Mode::Off;
-    const bool store_pair = store_mode != StageStore::Mode::Off && IsStorablePair(graphics_key) &&
+    // A mesh pipeline (mesh + pixel fills the same two slots as vertex + pixel) is not stored
+    const bool mesh_key = maxwell3d->regs.IsMeshEnabled();
+    const bool store_pair = store_mode != StageStore::Mode::Off && !mesh_key &&
+                            IsStorablePair(graphics_key) &&
                             t_dropped_unmapped_pointer_word == nullptr;
     std::unique_ptr<GraphicsPipeline> pipeline;
     bool stored_hit = false;
     std::array<std::vector<u32>, 2> stored_spirv;
     std::array<Shader::Info, 2> stored_infos;
+    if (store_mode != StageStore::Mode::Off && mesh_key) {
+        // The store keeps vertex + pixel pairs only: the hitch log's mesh waits get a line too
+        // (s3 is 0 without a task program: s1 is then the mesh program)
+        stage_store_counts.Add(StageStoreCounts::NotStorable, graphics_key.Hash(),
+                               fmt::format("mesh s1:{:016x} s3:{:016x} s5:{:016x}",
+                                           graphics_key.unique_hashes[1],
+                                           graphics_key.unique_hashes[3],
+                                           graphics_key.unique_hashes[5]));
+    }
     if (store_pair) {
         const bool use = store_mode == StageStore::Mode::Use;
         pipeline = CreateStoredGraphicsPipeline(environments.Span(), use, stored_hit,

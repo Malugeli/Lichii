@@ -328,6 +328,20 @@ public:
     void SetGuessMissing(const GuessMissing* guess_) noexcept {
         guess = guess_;
     }
+
+    /// EDEN_NX2_PRECOMPILE_RECORDED_READS: what records of a program answered, for the game-file
+    /// program's translation to read instead of guessing (constant buffer words, texture types
+    /// and formats, storage pointer classifications)
+    struct RecordedAnswers {
+        ::Common::unordered_map<u32, Shader::TextureType> texture_types;
+        ::Common::unordered_map<u32, Shader::TexturePixelFormat> texture_pixel_formats;
+        ::Common::unordered_map<u64, u32> cbuf_values;
+        ::Common::unordered_map<u64, u8> storage_pointer_types;
+    };
+    /// Adds this record's answers to `answers`; reads `answers` holds already keep their answer
+    void AddAnswersTo(RecordedAnswers& answers) const;
+    /// Answers those reads as recorded (InitGameFileProgram first); the guess stays for the rest
+    void AdoptAnswers(const RecordedAnswers& answers);
     ~FileEnvironment() override = default;
 
     FileEnvironment& operator=(FileEnvironment&&) noexcept = default;

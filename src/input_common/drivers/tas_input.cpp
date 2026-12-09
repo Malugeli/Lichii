@@ -6,8 +6,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <sstream>
+#include <string_view>
 #include <fmt/ranges.h>
 
+#include "common/cpu_features.h"
 #include "common/fs/file.h"
 #include "common/fs/fs_types.h"
 #include "common/fs/path_util.h"
@@ -94,6 +96,23 @@ void Tas::StartHarness() {
             Common::FS::ReadStringFromFile(std::string{play}, Common::FS::FileType::BinaryFile);
         harness_script = ParseTasText(text);
         harness_play = true;
+        // Scripts were recorded at nx2_frame_rate_limit=60, a line per present of at least 1/60 s
+        // of guest time. EDEN_NX2_TAS_PACE=guest (default): the next line at the first present
+        // 1/EDEN_NX2_TAS_PACE_HZ (60) s of guest time after the line before was due, one line
+        // per present at most; =present: one line per guest present.
+        const char* const pace = std::getenv("EDEN_NX2_TAS_PACE");
+        harness_pace_guest = pace == nullptr || std::string_view{pace} != "present";
+        const char* const hz_text = std::getenv("EDEN_NX2_TAS_PACE_HZ");
+        const long long hz = hz_text != nullptr ? std::strtoll(hz_text, nullptr, 10) : 60;
+        harness_period_ns = 1'000'000'000LL / (hz > 0 ? hz : 60);
+        if (harness_pace_guest) {
+            LOG_INFO(Input,
+                     "TAS HARNESS pacing: one line per {:.3f} ms of guest time, at most one per "
+                     "present",
+                     static_cast<double>(harness_period_ns) / 1e6);
+        } else {
+            LOG_INFO(Input, "TAS HARNESS pacing: one line per guest present");
+        }
         LOG_INFO(Input, "TAS HARNESS play: {} frames from {}", harness_script.size(), play);
         if (harness_script.empty()) {
             LOG_ERROR(Input, "TAS HARNESS play: script {} is empty or missing", play);
@@ -146,21 +165,47 @@ void Tas::OnGuestPresent(u64 present) {
     if (!harness_play || harness_play_done) {
         return;
     }
-    if (frame < harness_script.size()) {
-        const TASCommand& command = harness_script[frame];
+    // The guest's clock (CoreTiming::GetGlobalTimeNs, multicore)
+    const s64 guest_ns = Common::g_wall_clock.GetTimeNS().count();
+    ++harness_presents;
+    bool advanced = harness_presents == 1;
+    if (harness_presents == 1) {
+        harness_line = 0;
+        harness_next_due_ns = guest_ns + harness_period_ns;
+    } else if (!harness_pace_guest) {
+        harness_line = frame;
+        advanced = true;
+    } else if (guest_ns >= harness_next_due_ns) {
+        // One line per present at most: a line held for a short tap is never skipped
+        ++harness_line;
+        advanced = true;
+        harness_next_due_ns += harness_period_ns;
+        // Presents slower than the line rate: a line each, with no burst of lines afterwards
+        if (guest_ns - harness_next_due_ns > harness_period_ns) {
+            harness_next_due_ns = guest_ns;
+        }
+    }
+    const double guest_ms = static_cast<double>(guest_ns) / 1e6;
+    if (harness_line < harness_script.size()) {
+        const TASCommand& command = harness_script[harness_line];
         ApplyCommand(0, command); // Player 1
         ApplyCommand(8, command); // Handheld
-        current_command = static_cast<size_t>(frame + 1);
-        if (frame == 0 || (frame + 1) % 3600 == 0) {
-            LOG_INFO(Input, "TAS HARNESS play frame {}/{} (guest present {})", frame + 1,
-                     harness_script.size(), present);
+        current_command = static_cast<size_t>(harness_line + 1);
+        if (advanced && (harness_line == 0 || (harness_line + 1) % 3600 == 0)) {
+            LOG_INFO(Input,
+                     "TAS HARNESS pacing: line {}/{} at guest_ms {:.3f} presents {} (guest "
+                     "present {})",
+                     harness_line + 1, harness_script.size(), guest_ms, harness_presents,
+                     present);
         }
         return;
     }
     harness_play_done = true;
     ClearInput();
-    LOG_INFO(Input, "TAS HARNESS play finished: {} frames (guest present {})",
-             harness_script.size(), present);
+    LOG_INFO(Input,
+             "TAS HARNESS play finished: {} frames (guest present {}) at guest_ms {:.3f} presents "
+             "{}",
+             harness_script.size(), present, guest_ms, harness_presents);
 }
 
 void Tas::ApplyCommand(size_t port, const TASCommand& command) {

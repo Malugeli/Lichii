@@ -112,6 +112,72 @@ void DisableOverwolfLayers() {
     });
 }
 
+// EDEN_NX2_DRIVER_CACHE_DIR=<dir> (AMD, experiment): the driver keeps its pipeline cache file in
+// <dir> as <EDEN_NX2_DRIVER_CACHE_NAME, default lichii>.parc instead of
+// %LOCALAPPDATA%\AMD\VkCache\<exe path hash>.parc, through AMDVLK's AMD_VK_PIPELINE_CACHE_PATH /
+// AMD_VK_PIPELINE_CACHE_FILENAME (set before the driver loads; an AMD_VK_PIPELINE_CACHE_PATH of
+// the user's own wins). Lichii's precompile then shares the folder with no other application's
+// files (DriverCacheFiles::Directory follows it), and the name no longer depends on the exe path.
+// EDEN_NX2_DRIVER_CACHE_SEAL_MIB=<n>: cache files in <dir> of at least n MiB are made read-only
+// first; the driver reads them and writes new entries to a further file (_1, _2, ...), so what an
+// earlier precompile shard wrote is never wrapped over, and the cache can hold more than one file's
+// 4160 MiB. Whether the closed Windows driver honours either is checked by the precompile log
+// (DRIVER CACHE before/after list the files in <dir>).
+void RedirectAmdPipelineCache() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        const char* const dir = std::getenv("EDEN_NX2_DRIVER_CACHE_DIR");
+        if (dir == nullptr || dir[0] == '\0') {
+            return;
+        }
+        if (const char* const own = std::getenv("AMD_VK_PIPELINE_CACHE_PATH");
+            own != nullptr && own[0] != '\0') {
+            LOG_INFO(Render_Vulkan, "DRIVER CACHE: AMD_VK_PIPELINE_CACHE_PATH={} is set already",
+                     own);
+            return;
+        }
+        const char* const name_env = std::getenv("EDEN_NX2_DRIVER_CACHE_NAME");
+        const std::string name =
+            name_env != nullptr && name_env[0] != '\0' ? name_env : std::string{"lichii"};
+        const std::filesystem::path folder{dir};
+        std::error_code ec;
+        std::filesystem::create_directories(folder, ec);
+        if (_putenv_s("AMD_VK_PIPELINE_CACHE_PATH", dir) != 0 ||
+            _putenv_s("AMD_VK_PIPELINE_CACHE_FILENAME", name.c_str()) != 0) {
+            LOG_ERROR(Render_Vulkan, "DRIVER CACHE: the redirect to {} could not be set", dir);
+            return;
+        }
+        std::string sealed;
+        if (const char* const seal_env = std::getenv("EDEN_NX2_DRIVER_CACHE_SEAL_MIB")) {
+            const unsigned long long seal_bytes = std::strtoull(seal_env, nullptr, 10) << 20;
+            for (const auto& entry : std::filesystem::directory_iterator(folder, ec)) {
+                if (entry.path().extension() != ".parc") {
+                    continue;
+                }
+                std::error_code size_ec;
+                const auto size = entry.file_size(size_ec);
+                if (size_ec || seal_bytes == 0 || size < seal_bytes) {
+                    continue;
+                }
+                const DWORD attributes = GetFileAttributesW(entry.path().c_str());
+                if (attributes == INVALID_FILE_ATTRIBUTES) {
+                    continue;
+                }
+                if ((attributes & FILE_ATTRIBUTE_READONLY) == 0 &&
+                    SetFileAttributesW(entry.path().c_str(),
+                                       attributes | FILE_ATTRIBUTE_READONLY) == 0) {
+                    continue;
+                }
+                sealed += fmt::format(" {}={}", entry.path().filename().string(), size);
+            }
+        }
+        LOG_INFO(Render_Vulkan,
+                 "DRIVER CACHE redirected: AMD_VK_PIPELINE_CACHE_PATH={} "
+                 "AMD_VK_PIPELINE_CACHE_FILENAME={} | read-only:{}",
+                 dir, name, sealed.empty() ? std::string{" none"} : sealed);
+    });
+}
+
 } // namespace
 #endif
 
@@ -119,6 +185,7 @@ std::shared_ptr<Common::DynamicLibrary> OpenLibrary(
     [[maybe_unused]] Core::Frontend::GraphicsContext* context) {
 #ifdef _WIN32
     DisableOverwolfLayers();
+    RedirectAmdPipelineCache();
 #endif
     LOG_DEBUG(Render_Vulkan, "Looking for a Vulkan library");
 #if defined(__ANDROID__) && defined(ARCHITECTURE_arm64)

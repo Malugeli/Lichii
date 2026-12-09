@@ -90,8 +90,9 @@ struct ReadLog {
     std::map<Key, u64> reads;
 
     /// Whether `live` answers every read as recorded. The reads reach `live`, which memoizes them
-    /// for its pipeline record as a translation would.
-    [[nodiscard]] bool Replay(Shader::Environment& live) const;
+    /// for its pipeline record as a translation would. On a mismatch, `why` (when given) gets the
+    /// first read that differs, with the stored and the live answer.
+    [[nodiscard]] bool Replay(Shader::Environment& live, std::string* why = nullptr) const;
 };
 
 /// Forwards every call to the environment it wraps and records the answers
@@ -195,13 +196,18 @@ public:
     /// Reads the index of a finished file made with the same stamp
     bool OpenForRead(const std::filesystem::path& path, const std::string& stamp);
 
-    /// Thread-safe. An entry of a pair already written is dropped.
+    /// Thread-safe. A pair keeps up to MaxReadSets entries, one per set of reads (the same
+    /// programs drawn with other constant buffer words or textures); an entry whose reads the
+    /// pair already has, or past that, is dropped. The first written is tried first.
     void Append(const Entry& entry);
     /// Writes the index and closes the file
     void Finish();
 
-    /// Thread-safe; nullopt when the pair isn't stored or its entry can't be read
-    [[nodiscard]] std::optional<Entry> Find(u64 vertex, u64 pixel) const;
+    /// Thread-safe: the pair's readable entries in the order they were written; none when the
+    /// pair isn't stored
+    [[nodiscard]] std::vector<Entry> Find(u64 vertex, u64 pixel) const;
+
+    static constexpr size_t MaxReadSets = 8;
 
     [[nodiscard]] size_t Size() const;
     [[nodiscard]] bool IsOpen() const noexcept {
@@ -219,7 +225,12 @@ private:
     std::FILE* file{};
     bool writing{};
     u64 bytes_written{};
-    std::unordered_map<std::pair<u64, u64>, u64, PairHash> index; ///< pair -> entry offset
+    /// pair -> its entries' offsets, in the order written (the file's index lists a pair once
+    /// per entry, so a file with one entry per pair reads the same)
+    std::unordered_map<std::pair<u64, u64>, std::vector<u64>, PairHash> index;
+    /// While writing: pair -> ReadsHash of each entry written
+    std::unordered_map<std::pair<u64, u64>, std::vector<u64>, PairHash> written_reads;
+    size_t entries{};
 };
 
 } // namespace Vulkan::StageStore

@@ -216,5 +216,11 @@ private:
     u64 harness_recorded{};
     u64 harness_base{~0ULL};
     std::vector<TASCommand> harness_script;
+    /// Play pacing (EDEN_NX2_TAS_PACE): by guest time (default) or one line per present
+    bool harness_pace_guest{true};
+    s64 harness_period_ns{};   ///< Guest time per script line (EDEN_NX2_TAS_PACE_HZ, 60)
+    u64 harness_line{};        ///< The line applied now
+    s64 harness_next_due_ns{}; ///< Guest time at which the next line is due
+    u64 harness_presents{};    ///< Guest presents since play began
 };
 } // namespace InputCommon::TasInput

@@ -9,6 +9,8 @@
 #include <string_view>
 #include <type_traits>
 
+#include <fmt/format.h>
+
 #include "common/logging.h"
 #include "common/zstd_compression.h"
 #include "video_core/renderer_vulkan/stage_store.h"
@@ -517,6 +519,46 @@ u64 HashWords(std::span<const u64> words) {
     return hash;
 }
 
+constexpr std::array<const char*, 19> ReadOpNames{
+    "cbuf",          "texture_type",    "pixel_format",     "pixel_format_integer",
+    "viewport",      "storage_pointer", "indirect_storage", "replace_constant",
+    "translate_address", "local_memory_high", "is_native",  "has_native_instructions",
+    "has_hle_macro_state", "texture_bound_buffer", "local_memory", "shared_memory",
+    "workgroup_size", "null_storage_slots", "mapped_storage_keys"};
+
+const char* ReadOpName(ReadOp op) {
+    const size_t index = static_cast<size_t>(op);
+    return index < ReadOpNames.size() ? ReadOpNames[index] : "unknown";
+}
+
+/// Identifies an entry's reads: two entries of a pair with the same hash read the same
+u64 ReadsHash(const std::array<ReadLog, 2>& reads) {
+    std::vector<u64> words;
+    for (const ReadLog& log : reads) {
+        for (size_t i = 0; i < log.sph.size(); i += 8) {
+            u64 word = 0;
+            std::memcpy(&word, log.sph.data() + i, (std::min<size_t>)(8, log.sph.size() - i));
+            words.push_back(word);
+        }
+        for (const u32 mask : log.gp_passthrough_mask) {
+            words.push_back(mask);
+        }
+        for (const u32 reg : log.mesh_registers) {
+            words.push_back(reg);
+        }
+        words.push_back((u64{log.stage} << 32) | log.start_address);
+        words.push_back((log.proprietary_driver ? 1U : 0U) | (log.read_code ? 2U : 0U));
+        words.push_back((u64{log.code_lowest} << 32) | log.code_highest);
+        words.push_back(log.reads.size());
+        for (const auto& [key, value] : log.reads) {
+            words.push_back((u64{static_cast<u32>(key.op)} << 32) | key.a);
+            words.push_back((u64{key.b} << 32) | key.c);
+            words.push_back(value);
+        }
+    }
+    return HashWords(words);
+}
+
 int Seek(std::FILE* file, s64 offset, int origin) {
 #ifdef _WIN32
     return _fseeki64(file, offset, origin);
@@ -552,15 +594,39 @@ Mode GetMode() {
 
 // ReadLog
 
-bool ReadLog::Replay(Shader::Environment& live) const {
-    if (std::memcmp(sph.data(), &live.SPH(), sph.size()) != 0 ||
-        gp_passthrough_mask != live.GpPassthroughMask() ||
-        mesh_registers != live.MeshRegisters() ||
-        std::memcmp(mesh_primitive_header.data(), &live.MeshPrimitiveHeader(),
-                    mesh_primitive_header.size()) != 0 ||
-        stage != static_cast<u32>(live.ShaderStage()) || start_address != live.StartAddress() ||
-        proprietary_driver != live.IsProprietaryDriver()) {
+bool ReadLog::Replay(Shader::Environment& live, std::string* why) const {
+    const auto differs = [why](std::string text) {
+        if (why != nullptr) {
+            *why = std::move(text);
+        }
         return false;
+    };
+    if (std::memcmp(sph.data(), &live.SPH(), sph.size()) != 0) {
+        return differs("sph");
+    }
+    if (gp_passthrough_mask != live.GpPassthroughMask()) {
+        return differs("gp_passthrough_mask");
+    }
+    if (mesh_registers != live.MeshRegisters()) {
+        return differs(fmt::format("mesh_registers stored={:08x},{:08x},{:08x} live={:08x},"
+                                   "{:08x},{:08x}",
+                                   mesh_registers[0], mesh_registers[1], mesh_registers[2],
+                                   live.MeshRegisters()[0], live.MeshRegisters()[1],
+                                   live.MeshRegisters()[2]));
+    }
+    if (std::memcmp(mesh_primitive_header.data(), &live.MeshPrimitiveHeader(),
+                    mesh_primitive_header.size()) != 0) {
+        return differs("mesh_primitive_header");
+    }
+    if (stage != static_cast<u32>(live.ShaderStage())) {
+        return differs("stage");
+    }
+    if (start_address != live.StartAddress()) {
+        return differs(fmt::format("start_address stored={:#x} live={:#x}", start_address,
+                                   live.StartAddress()));
+    }
+    if (proprietary_driver != live.IsProprietaryDriver()) {
+        return differs("proprietary_driver");
     }
     for (const auto& [key, value] : reads) {
         u64 answer = 0;
@@ -636,10 +702,15 @@ bool ReadLog::Replay(Shader::Environment& live) const {
             answer = HashWords(live.MappedStoragePointerKeys());
             break;
         default:
-            return false;
+            return differs(fmt::format("unknown op {}", static_cast<u32>(key.op)));
         }
         if (answer != value) {
-            return false;
+            // e.g. "cbuf a=0 b=0x130 c=0 stored=0x... live=0x..." (a bank, b offset; for
+            // textures a is the raw handle)
+            return differs(fmt::format("{} a={:#x} b={:#x} c={:#x} stored={:#x} live={:#x} "
+                                       "({} reads)",
+                                       ReadOpName(key.op), key.a, key.b, key.c, value, answer,
+                                       reads.size()));
         }
     }
     if (read_code) {
@@ -965,12 +1036,13 @@ bool Store::OpenForRead(const std::filesystem::path& path, const std::string& st
         return fail("damaged index");
     }
     index.reserve(static_cast<size_t>(count));
+    entries = static_cast<size_t>(count);
     for (u64 i = 0; i < count; ++i) {
         std::array<u64, 3> item{};
         if (!ReadAll(file, item.data(), sizeof(item))) {
             return fail("index cut short");
         }
-        index.emplace(std::pair{item[0], item[1]}, item[2]);
+        index[std::pair{item[0], item[1]}].push_back(item[2]);
     }
     return true;
 }
@@ -985,7 +1057,10 @@ void Store::Append(const Entry& entry) {
         return;
     }
     const std::pair key{entry.vertex, entry.pixel};
-    if (index.contains(key)) {
+    const u64 reads_hash = ReadsHash(entry.reads);
+    std::vector<u64>& pair_reads = written_reads[key];
+    if (pair_reads.size() >= MaxReadSets ||
+        std::ranges::find(pair_reads, reads_hash) != pair_reads.end()) {
         return;
     }
     const u32 compressed_size = static_cast<u32>(compressed.size());
@@ -997,7 +1072,9 @@ void Store::Append(const Entry& entry) {
         return;
     }
     bytes_written += sizeof(compressed_size) + sizeof(raw_size) + compressed.size();
-    index.emplace(key, offset);
+    index[key].push_back(offset);
+    pair_reads.push_back(reads_hash);
+    ++entries;
 }
 
 void Store::Finish() {
@@ -1006,60 +1083,68 @@ void Store::Finish() {
         return;
     }
     const u64 index_offset = bytes_written;
-    const u64 count = index.size();
+    const u64 count = entries;
     bool ok = WriteAll(file, &count, sizeof(count));
-    for (const auto& [key, offset] : index) {
-        const std::array<u64, 3> item{key.first, key.second, offset};
-        ok = ok && WriteAll(file, item.data(), sizeof(item));
+    for (const auto& [key, offsets] : index) {
+        for (const u64 offset : offsets) {
+            const std::array<u64, 3> item{key.first, key.second, offset};
+            ok = ok && WriteAll(file, item.data(), sizeof(item));
+        }
     }
     ok = ok && WriteAll(file, &index_offset, sizeof(index_offset)) &&
          WriteAll(file, IndexMagic.data(), IndexMagic.size());
     std::fclose(file);
     file = nullptr;
     writing = false;
-    LOG_INFO(Render_Vulkan, "STAGE STORE written: {} pipelines, {} bytes{}", count,
-             index_offset, ok ? "" : " (index write failed)");
+    LOG_INFO(Render_Vulkan, "STAGE STORE written: {} pipelines ({} read sets), {} bytes{}",
+             index.size(), count, index_offset, ok ? "" : " (index write failed)");
+    written_reads.clear();
 }
 
-std::optional<Entry> Store::Find(u64 vertex, u64 pixel) const {
-    std::vector<u8> compressed;
-    u32 raw_size{};
+std::vector<Entry> Store::Find(u64 vertex, u64 pixel) const {
+    std::vector<Entry> found;
+    std::vector<std::pair<std::vector<u8>, u32>> blobs; // compressed, raw size
     {
         std::scoped_lock lock{mutex};
         if (file == nullptr || writing) {
-            return std::nullopt;
+            return found;
         }
         const auto it = index.find(std::pair{vertex, pixel});
         if (it == index.end()) {
-            return std::nullopt;
+            return found;
         }
-        u32 compressed_size{};
-        if (Seek(file, static_cast<s64>(it->second), SEEK_SET) != 0 ||
-            !ReadAll(file, &compressed_size, sizeof(compressed_size)) ||
-            !ReadAll(file, &raw_size, sizeof(raw_size)) || compressed_size > MaxEntryBytes ||
-            raw_size > MaxEntryBytes) {
-            return std::nullopt;
-        }
-        compressed.resize(compressed_size);
-        if (!ReadAll(file, compressed.data(), compressed.size())) {
-            return std::nullopt;
+        for (const u64 offset : it->second) {
+            u32 compressed_size{};
+            u32 raw_size{};
+            if (Seek(file, static_cast<s64>(offset), SEEK_SET) != 0 ||
+                !ReadAll(file, &compressed_size, sizeof(compressed_size)) ||
+                !ReadAll(file, &raw_size, sizeof(raw_size)) || compressed_size > MaxEntryBytes ||
+                raw_size > MaxEntryBytes) {
+                continue;
+            }
+            std::vector<u8> compressed(compressed_size);
+            if (!ReadAll(file, compressed.data(), compressed.size())) {
+                continue;
+            }
+            blobs.emplace_back(std::move(compressed), raw_size);
         }
     }
-    try {
-        const std::vector<u8> raw = Common::Compression::DecompressDataZSTD(compressed);
-        if (raw.size() != raw_size) {
-            return std::nullopt;
+    for (const auto& [compressed, raw_size] : blobs) {
+        try {
+            const std::vector<u8> raw = Common::Compression::DecompressDataZSTD(compressed);
+            if (raw.size() != raw_size) {
+                continue;
+            }
+            Entry entry = DecodeEntry(raw);
+            if (entry.vertex == vertex && entry.pixel == pixel) {
+                found.push_back(std::move(entry));
+            }
+        } catch (const std::exception& e) {
+            LOG_WARNING(Render_Vulkan, "STAGE STORE entry {:016x}/{:016x} unreadable: {}",
+                        vertex, pixel, e.what());
         }
-        Entry entry = DecodeEntry(raw);
-        if (entry.vertex != vertex || entry.pixel != pixel) {
-            return std::nullopt;
-        }
-        return entry;
-    } catch (const std::exception& e) {
-        LOG_WARNING(Render_Vulkan, "STAGE STORE entry {:016x}/{:016x} unreadable: {}", vertex,
-                    pixel, e.what());
-        return std::nullopt;
     }
+    return found;
 }
 
 size_t Store::Size() const {

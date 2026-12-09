@@ -1391,6 +1391,36 @@ void FileEnvironment::Deserialize(std::istream& file, std::streampos end) {
     is_proprietary_driver = texture_bound == 2 || Shader::Ampere::HasNativeAddressMap(code);
 }
 
+void FileEnvironment::AddAnswersTo(RecordedAnswers& answers) const {
+    for (const auto& [handle, type] : texture_types) {
+        answers.texture_types.emplace(handle, type);
+    }
+    for (const auto& [handle, format] : texture_pixel_formats) {
+        answers.texture_pixel_formats.emplace(handle, format);
+    }
+    for (const auto& [key, value] : cbuf_values) {
+        answers.cbuf_values.emplace(key, value);
+    }
+    for (const auto& [key, type] : storage_pointer_types) {
+        answers.storage_pointer_types.emplace(key, type);
+    }
+}
+
+void FileEnvironment::AdoptAnswers(const RecordedAnswers& answers) {
+    for (const auto& [handle, type] : answers.texture_types) {
+        texture_types.emplace(handle, type);
+    }
+    for (const auto& [handle, format] : answers.texture_pixel_formats) {
+        texture_pixel_formats.emplace(handle, format);
+    }
+    for (const auto& [key, value] : answers.cbuf_values) {
+        cbuf_values.emplace(key, value);
+    }
+    for (const auto& [key, type] : answers.storage_pointer_types) {
+        storage_pointer_types.emplace(key, type);
+    }
+}
+
 void FileEnvironment::InitGameFileProgram(std::vector<u64> lowered, Shader::Stage stage_,
                                           const Shader::ProgramHeader& header,
                                           u32 texture_bound_, u32 start_address_,

@@ -40,7 +40,23 @@ struct File {
     s64 entries{-1}; ///< Footer entry count, -1 without a footer
 };
 
+/// EDEN_NX2_DRIVER_CACHE_DIR (Vulkan::OpenLibrary): the driver's cache files are there
+[[nodiscard]] inline bool Redirected() {
+    const char* const dir = std::getenv("EDEN_NX2_DRIVER_CACHE_DIR");
+    const char* const own = std::getenv("AMD_VK_PIPELINE_CACHE_PATH");
+    return dir != nullptr && dir[0] != '\0' && own != nullptr && std::string_view{own} == dir;
+}
+
+/// EDEN_NX2_DRIVER_CACHE_SEAL_MIB: earlier files are read-only shards, only the new one grows
+[[nodiscard]] inline bool Sealing() {
+    const char* const seal = std::getenv("EDEN_NX2_DRIVER_CACHE_SEAL_MIB");
+    return Redirected() && seal != nullptr && std::strtoull(seal, nullptr, 10) != 0;
+}
+
 inline std::filesystem::path Directory() {
+    if (Redirected()) {
+        return std::filesystem::path{std::getenv("EDEN_NX2_DRIVER_CACHE_DIR")};
+    }
     const char* const local = std::getenv("LOCALAPPDATA");
     if (local == nullptr) {
         return {};
@@ -249,6 +265,10 @@ struct Budget {
         b.enabled = !Directory().empty() && (off == nullptr || std::string_view{off} != "0");
         const char* const folder = std::getenv("EDEN_NX2_DRIVER_CACHE_FOLDER_MIB");
         b.folder_limit = folder ? std::strtoull(folder, nullptr, 10) << 20 : WrapBytes;
+        if (Sealing() && folder == nullptr) {
+            // Read-only shards can't be wrapped over or pruned: only the file limit counts
+            b.folder_limit = ~0ULL;
+        }
         b.file_limit = WrapBytes > ReserveBytes() ? WrapBytes - ReserveBytes() : 0;
         b.sizes_before = Sizes();
         for (const auto& [name, size] : b.sizes_before) {
