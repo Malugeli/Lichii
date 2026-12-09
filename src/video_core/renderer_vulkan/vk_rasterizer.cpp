@@ -34,6 +34,8 @@
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/exception.h"
 #include "common/logging.h"
+#include "common/spin_recursive_mutex.h"
+#include "common/thread.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "video_core/buffer_cache/buffer_cache.h"
@@ -68,6 +70,7 @@
 #include "video_core/nx2_perf.h"
 #include "video_core/nx2_profile.h"
 #include "video_core/nx2_render_view.h"
+#include "video_core/nx2_stutter_trace.h"
 #include "video_core/renderer_vulkan/submission_policy.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
@@ -111,6 +114,33 @@ using VideoCommon::ImageViewType;
 
 
 namespace {
+
+/// Takes a dispatch's cache locks (`lock`), as the 'lock wait' zone. With EDEN_NX2_STUTTER_TRACE
+/// a wait of 20 ms or more logs Nx2LockWait with the threads that held the locks when it began.
+template <typename Lock>
+void TimedCacheLock(std::string_view site, Common::SpinRecursiveMutex& texture_mutex,
+                    Common::SpinRecursiveMutex* buffer_mutex, Lock&& lock) {
+    if (!VideoCommon::StutterTrace::Enabled()) {
+        lock();
+        return;
+    }
+    const VideoCommon::Nx2Profile::Scope scope{VideoCommon::Nx2Profile::Zone::LockWait};
+    const std::thread::id texture_owner = texture_mutex.Owner();
+    const std::thread::id buffer_owner =
+        buffer_mutex != nullptr ? buffer_mutex->Owner() : std::thread::id{};
+    const auto start = std::chrono::steady_clock::now();
+    lock();
+    const double ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start)
+            .count();
+    if (ms >= 20.0) {
+        const auto name = [](std::thread::id id) {
+            return id == std::thread::id{} ? std::string{"none"} : Common::ThreadNameOf(id);
+        };
+        LOG_INFO(Render_Vulkan, "Nx2LockWait ms={:.1f} site={} texture_owner={} buffer_owner={}",
+                 ms, site, name(texture_owner), name(buffer_owner));
+    }
+}
 
 /// read_gpu_memory: the first address space (the bound channel's first) that maps the whole range,
 /// read as the GPU reads it, without flushing GPU caches.
@@ -3943,13 +3973,17 @@ void RasterizerVulkan::PlayUnlentDispatch(UnlentDispatch& dispatch) {
         VideoCommon::GpuSplit::SetPlayingPosition(~u64{0});
     };
     Profile::Scope profile_scope{Profile::Zone::Compute};
-    FlushWork(true);
+    {
+        Profile::Scope flush_scope{Profile::Zone::FlushWork};
+        FlushWork(true);
+    }
     auto& slots = buffer_cache_runtime.Nx2Slots();
     if (dispatch.list_slot && !slots.Held(*dispatch.list_slot)) {
         split.NoteUnlentSlotUnheld();
         return;
     }
-    std::scoped_lock lock{texture_cache.mutex};
+    std::unique_lock lock{texture_cache.mutex, std::defer_lock};
+    TimedCacheLock("unlent dispatch", texture_cache.mutex, nullptr, [&] { lock.lock(); });
     ComputePipeline* const pipeline = dispatch.pipeline;
     const bool direct = !dispatch.indirect && !dispatch.list_slot;
     // Until a dispatch overwrites the scene, each direct one binds only after the effects are
@@ -4059,8 +4093,11 @@ void RasterizerVulkan::DispatchCompute() {
         return;
     }
     VideoCommon::Nx2Profile::Scope profile_scope{VideoCommon::Nx2Profile::Zone::Compute};
-    FlushWork(true);
-    gpu_memory->FlushCaching();
+    {
+        VideoCommon::Nx2Profile::Scope flush_scope{VideoCommon::Nx2Profile::Zone::FlushWork};
+        FlushWork(true);
+        gpu_memory->FlushCaching();
+    }
     if (frame_dump.Capturing()) {
         frame_dump.EndPass();
         frame_dump.DrainIfFull();
@@ -4075,7 +4112,10 @@ void RasterizerVulkan::DispatchCompute() {
         if (kepler_compute->IsNativeMode()) throw Shader::RuntimeError("Native compute pipeline unavailable");
         return;
     }
-    std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};
+    std::unique_lock buffer_lock{buffer_cache.mutex, std::defer_lock};
+    std::unique_lock texture_lock{texture_cache.mutex, std::defer_lock};
+    TimedCacheLock("dispatch", texture_cache.mutex, &buffer_cache.mutex,
+                   [&] { std::lock(buffer_lock, texture_lock); });
     std::optional<ByteAddressedShadow> byte_addressed_shadow;
     buffer_cache.Nx2CollectListCopies(true);
     SCOPE_EXIT {
@@ -6251,6 +6291,8 @@ bool RasterizerVulkan::TryOcarinaUpscale(const ComputePipeline& pipeline, u64 na
         !OcarinaTemporalEnabled()) {
         return false;
     }
+    const VideoCommon::Nx2Profile::Scope upscale_scope{
+        VideoCommon::Nx2Profile::Zone::TemporalUpscale};
     const bool native_resolution =
         oot_backend == VideoCommon::OcarinaUpscaleBackend::Dlss &&
         Settings::GetNvidiaDlssRuntimeSettings().quality == Settings::NvidiaDlssQuality::Native;

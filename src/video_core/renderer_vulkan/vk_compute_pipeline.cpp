@@ -498,10 +498,11 @@ ComputePipeline::ConfigureResult ComputePipeline::Configure(
     TextureCacheRuntime& texture_runtime, PipelineCache& pipelines,
     std::optional<ByteAddressedShadow>& shadow, BindCommand* deferred_bind) {
     shadow.reset();
-    guest_descriptor_queue.Acquire(scheduler, num_descriptor_entries, uses_descriptor_buffer);
-
     using VideoCommon::Nx2Profile::Zone;
     std::optional<VideoCommon::Nx2Profile::Scope> part;
+    part.emplace(Zone::DescriptorAcquire);
+    guest_descriptor_queue.Acquire(scheduler, num_descriptor_entries, uses_descriptor_buffer);
+
     part.emplace(Zone::ComputeStorage);
     buffer_cache.SetComputeUniformBufferState(info.constant_buffer_mask, &uniform_buffer_sizes);
     buffer_cache.UnbindComputeStorageBuffers();
@@ -904,7 +905,11 @@ bool ComputePipeline::ConfigureRender(const BackHalf& half, const VideoCommon::C
             }
         }
     }
-    guest_descriptor_queue.Acquire(scheduler, num_descriptor_entries, uses_descriptor_buffer);
+    {
+        const VideoCommon::Nx2Profile::Scope scope{
+            VideoCommon::Nx2Profile::Zone::DescriptorAcquire};
+        guest_descriptor_queue.Acquire(scheduler, num_descriptor_entries, uses_descriptor_buffer);
+    }
     guest_descriptor_queue.AddEntries({half.entries.data(), half.entries.size()});
     buffer_runtime.Arena().PlayCollected(half.commands, half.stamp);
     return FinishConfigure(scheduler, texture_cache, std::span(views.data(), views.size()),
@@ -992,8 +997,11 @@ ComputePipeline::ConfigureResult ComputePipeline::FinishConfigure(
     VkDeviceSize descriptor_buffer_offset{};
     u32 descriptor_buffer_chunk{};
     if (uses_descriptor_buffer) {
-        const DescriptorBufferRing::Allocation alloc{
-            descriptor_buffer_ring.Allocate(scheduler, descriptor_buffer_layout.size)};
+        const DescriptorBufferRing::Allocation alloc = [&] {
+            const VideoCommon::Nx2Profile::Scope scope{
+                VideoCommon::Nx2Profile::Zone::DescriptorAcquire};
+            return descriptor_buffer_ring.Allocate(scheduler, descriptor_buffer_layout.size);
+        }();
         if (!alloc.host) {
             LOG_DEBUG(Render_Vulkan, "Failed to reserve descriptor memory, skipping dispatch");
             return ConfigureResult::Failed;

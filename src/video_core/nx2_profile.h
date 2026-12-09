@@ -78,6 +78,8 @@ enum class Zone : u32 {
     ImageViewMake,        ///< A host image view made
     TextureRead,          ///< An upload's guest memory prefaulted and read
     TextureUntile,        ///< An upload's untiling (and conversion) into its staging buffer
+    LockWait,             ///< A dispatch waits for the buffer or texture cache lock
+    TemporalUpscale,      ///< Ocarina's temporal upscaler recorded (TryOcarinaUpscale)
     PresentWait,          ///< Present waits for the Vulkan worker or a free presentation frame
     QueueSubmit,          ///< vkQueueSubmit
     ComputeStorage,       ///< A dispatch reads and sizes its storage buffer bindings
@@ -98,7 +100,7 @@ inline constexpr std::array<const char*, static_cast<size_t>(Zone::Count)> zone_
     "writer wait", "list submit wait", "list GPU wait", "graphics pipeline miss",
     "compute pipeline miss", "pipeline wait", "shader capture", "texture cache", "GPU wait",
     "present", "worker idle", "worker execute", "image object", "image view make",
-    "texture read", "texture untile",
+    "texture read", "texture untile", "lock wait", "temporal upscale",
     "present wait", "queue submit", "compute storage", "compute images", "compute buffers",
     "compute downloads",
 };

@@ -9,8 +9,10 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "common/adpf.h"
@@ -853,7 +855,31 @@ void SetCurrentThreadPriority(ThreadPriority new_priority) {
 #endif
 }
 
+namespace {
+struct ThreadNames {
+    std::mutex mutex;
+    std::unordered_map<std::thread::id, std::string> names;
+};
+
+ThreadNames& GetThreadNames() {
+    static ThreadNames names;
+    return names;
+}
+} // Anonymous namespace
+
+std::string ThreadNameOf(std::thread::id id) {
+    ThreadNames& names = GetThreadNames();
+    std::scoped_lock lock{names.mutex};
+    const auto it = names.names.find(id);
+    return it != names.names.end() ? it->second : std::string{"unnamed"};
+}
+
 void SetCurrentThreadName(const char* name) {
+    {
+        ThreadNames& names = GetThreadNames();
+        std::scoped_lock lock{names.mutex};
+        names.names[std::this_thread::get_id()] = name;
+    }
 #ifdef _WIN32
     // Sets the debugger-visible name of the current thread (Windows 10+). Looked up at run time,
     // which also covers MinGW, whose headers may not declare it.

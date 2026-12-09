@@ -15,6 +15,7 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <string>
 #include <thread>
 #include "common/common_types.h"
 #include "common/polyfill_thread.h"
@@ -135,6 +136,8 @@ enum class ThreadPlacement : u32 {
 
 void SetCurrentThreadPriority(ThreadPriority new_priority);
 void SetCurrentThreadName(const char* name);
+/// The name a thread last gave itself with SetCurrentThreadName, or "unnamed".
+[[nodiscard]] std::string ThreadNameOf(std::thread::id id);
 void SetCurrentThreadToPerformanceCores();
 void SetCurrentThreadToEfficiencyCores();
 void SetCurrentThreadToBackgroundWork();

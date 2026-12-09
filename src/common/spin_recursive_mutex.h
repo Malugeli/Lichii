@@ -70,6 +70,11 @@ public:
         return owner.load(std::memory_order_relaxed) == std::this_thread::get_id();
     }
 
+    /// The thread holding it, or none (a hint: it can change at any moment).
+    [[nodiscard]] std::thread::id Owner() const noexcept {
+        return owner.load(std::memory_order_relaxed);
+    }
+
     void unlock() {
         if (--depth != 0) {
             return;
