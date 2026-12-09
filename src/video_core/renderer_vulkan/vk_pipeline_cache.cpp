@@ -5606,8 +5606,8 @@ void PipelineCache::LoadPipelinesV2(u64 title_id,
     if (std::getenv("EDEN_NX2_GRAPHICS_PRECOMPILE") != nullptr && !stop_loading.stop_requested()) {
         GraphicsPrecompile(title_id, precompile_plan, stop_loading);
         // EDEN_NX2_PRECOMPILE_RECORDS=0 leaves the recorded pipelines to the boot and the game
-        if (const char* const records = std::getenv("EDEN_NX2_PRECOMPILE_RECORDS");
-            (records == nullptr || std::string_view{records} != "0") &&
+        if (const char* const records_env = std::getenv("EDEN_NX2_PRECOMPILE_RECORDS");
+            (records_env == nullptr || std::string_view{records_env} != "0") &&
             !stop_loading.stop_requested()) {
             PrecompileRecordPipelines(title_id, precompile_plan, stop_loading);
         }
