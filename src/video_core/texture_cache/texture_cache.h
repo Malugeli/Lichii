@@ -953,30 +953,40 @@ void TextureCache<P>::LandGcWriteBacks() {
 template <class P>
 void TextureCache<P>::LandGcWriteBacksUnder(DAddr cpu_addr, size_t size) {
     const DAddr end = cpu_addr + size;
-    // A guest write reaching this cache from OnCacheInvalidations is still pending while it
-    // does, so LandGcWriteBack would keep the images under it after waiting for their copies:
-    // they stay cached now, without the wait.
+    // A guest write reaching this cache from OnCacheInvalidations is still pending while it does,
+    // its bytes (and those of the other pending writes) stored already. An image whose written
+    // ranges the guest's bytes cover whole has nothing left to write back: it stays cached, its
+    // write-back dropped without waiting for its copies. The others land below around the guest's
+    // bytes (LandGcWriteBack): kept cached instead, the GPU's bytes beside the write were lost
+    // (the image reloads from guest memory).
     if (pending_cpu_writes) {
-        boost::container::small_vector<ImageId, 4> kept;
+        KeepRanges guest;
+        guest.emplace_back(cpu_addr, end);
+        pending_cpu_writes([&](DAddr addr, size_t write_size) {
+            guest.emplace_back(addr, addr + write_size);
+        });
+        std::ranges::sort(guest);
+        boost::container::small_vector<ImageId, 4> covered;
         for (const GcWriteBack& entry : gc_write_backs) {
             const ImageBase& image = slot_images[entry.image_id];
             bool under = false;
+            bool whole = true;
             ForEachWrittenRange(image, [&](DAddr begin, DAddr range_end) {
                 under |= begin < end && cpu_addr < range_end;
+                DAddr cursor = begin;
+                for (const auto& [guest_begin, guest_end] : guest) {
+                    if (cursor >= range_end || guest_begin > cursor) {
+                        break;
+                    }
+                    cursor = (std::max)(cursor, guest_end);
+                }
+                whole &= cursor >= range_end;
             });
-            if (!under) {
-                continue;
-            }
-            const auto [landing_begin, landing_end] = GcWriteBackLanding(image);
-            bool pending = false;
-            pending_cpu_writes([&](DAddr addr, size_t write_size) {
-                pending |= addr < landing_end && landing_begin < addr + write_size;
-            });
-            if (pending) {
-                kept.push_back(entry.image_id);
+            if (under && whole) {
+                covered.push_back(entry.image_id);
             }
         }
-        for (const ImageId image_id : kept) {
+        for (const ImageId image_id : covered) {
             DropGcWriteBack(image_id);
         }
     }
@@ -1032,31 +1042,36 @@ void TextureCache<P>::LandGcWriteBack(GcWriteBack& entry,
         bool written = false;
         if (unchanged) {
             // As RunGarbageCollector's write-backs: inside a DownloadLanding over its device
-            // range, and not under a guest write still pending (it then stays cached).
+            // range. Not over the bytes of guest writes still pending, stored already: kept
+            // cached under one instead, the image lost the GPU's bytes beside it once it reloaded
+            // from guest memory.
             const auto [landing_begin, landing_end] = GcWriteBackLanding(image);
             const VideoCore::DownloadLanding landing{
                 landing_begin, landing_end, VideoCore::DownloadLanding::Source::TextureCache};
             try {
+                KeepRanges newer;
+                KeepNewerLanded(image, image.modification_tick, newer);
+                // The guest's bytes are newer than the image's.
+                const auto keep_guest = [&](DAddr guest_begin, DAddr guest_end) {
+                    ForEachWrittenRange(image, [&](DAddr begin, DAddr end) {
+                        const DAddr keep_begin = (std::max)(begin, guest_begin);
+                        const DAddr keep_end = (std::min)(end, guest_end);
+                        if (keep_begin < keep_end) {
+                            newer.emplace_back(keep_begin, keep_end);
+                        }
+                    });
+                };
+                if (guest_write) {
+                    keep_guest(guest_write->first, guest_write->second);
+                }
                 if (pending_cpu_writes) {
                     pending_cpu_writes([&](DAddr addr, size_t size) {
-                        kept |= addr < landing_end && landing_begin < addr + size;
+                        if (addr < landing_end && landing_begin < addr + size) {
+                            keep_guest(addr, addr + size);
+                        }
                     });
                 }
-                if (!kept) {
-                    KeepRanges newer;
-                    KeepNewerLanded(image, image.modification_tick, newer);
-                    if (guest_write) {
-                        // The guest's bytes are newer than the image's.
-                        ForEachWrittenRange(image, [&](DAddr begin, DAddr end) {
-                            const DAddr keep_begin = (std::max)(begin, guest_write->first);
-                            const DAddr keep_end = (std::min)(end, guest_write->second);
-                            if (keep_begin < keep_end) {
-                                newer.emplace_back(keep_begin, keep_end);
-                            }
-                        });
-                    }
-                    written = WriteBackImage(image, entry.copies, entry.map.mapped_span, newer);
-                }
+                written = WriteBackImage(image, entry.copies, entry.map.mapped_span, newer);
             } catch (const std::bad_alloc&) {
                 NoteHostOutOfMemory("write back", image);
                 kept = true;
