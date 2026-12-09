@@ -881,6 +881,27 @@ GraphicsPipeline::GraphicsPipeline(
         stage_infos[stage] = *info;
         enabled_uniform_buffer_masks[stage] = info->constant_buffer_mask;
         std::ranges::copy(info->constant_buffer_used_sizes, uniform_buffer_sizes[stage].begin());
+        // The shader's GetCbuf reads, and the storage buffer descriptors (address and size words)
+        // the SPIR-V backend reads from the constant buffers itself. A buffer the shader uses
+        // with no block recorded is read whole.
+        for (size_t cbuf = 0; cbuf < uniform_read_blocks[stage].size(); ++cbuf) {
+            u64 blocks = info->constant_buffer_read_blocks[cbuf];
+            if (blocks == 0 && (((info->constant_buffer_mask >> cbuf) & 1) != 0 ||
+                                info->constant_buffer_used_sizes[cbuf] != 0)) {
+                blocks = ~u64{0};
+            }
+            uniform_read_blocks[stage][cbuf] = blocks;
+        }
+        for (const auto& ssbo : info->storage_buffers_descriptors) {
+            if (ssbo.cbuf_index >= uniform_read_blocks[stage].size()) {
+                continue;
+            }
+            const u32 begin = ssbo.cbuf_offset & ~15u;
+            const u32 end = ssbo.cbuf_offset + 16;
+            for (u32 block = begin / 64; block < 64 && block * 64 < end; ++block) {
+                uniform_read_blocks[stage][ssbo.cbuf_index] |= u64{1} << block;
+            }
+        }
         num_image_elements += Shader::NumDescriptors(info->texture_buffer_descriptors);
         num_image_elements += Shader::NumDescriptors(info->image_buffer_descriptors);
         num_textures += Shader::NumDescriptors(info->texture_descriptors);
@@ -1287,7 +1308,8 @@ GraphicsPipeline::GraphicsPipeline(
 void GraphicsPipeline::ConfigureBack(bool is_indexed, BackHalf& half,
                                      GuestDescriptorQueue& capture) {
     namespace Profile = VideoCommon::Nx2Profile;
-    buffer_cache.SetUniformBuffersState(enabled_uniform_buffer_masks, &uniform_buffer_sizes);
+    buffer_cache.SetUniformBuffersState(enabled_uniform_buffer_masks, &uniform_buffer_sizes,
+                                        &uniform_read_blocks);
     {
         Profile::Scope scope{Profile::Zone::ReadHandles};
         // CanUnlend() guarantees no texel buffers, so num_image_elements equals total
@@ -1771,7 +1793,8 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
         texture_cache.SynchronizeDescriptors(false);
     }
 
-    buffer_cache.SetUniformBuffersState(enabled_uniform_buffer_masks, &uniform_buffer_sizes);
+    buffer_cache.SetUniformBuffersState(enabled_uniform_buffer_masks, &uniform_buffer_sizes,
+                                        &uniform_read_blocks);
 
     const auto& regs{maxwell3d->regs};
     const bool via_header_index{regs.sampler_binding == Maxwell::SamplerBinding::ViaHeaderBinding};
@@ -2653,7 +2676,8 @@ bool GraphicsPipeline::ConfigureDelta(bool is_indexed, std::optional<PreparedBin
     const u64 bound_view_serial = texture_cache.ImageViewRemovalSerial();
     // ConfigureImpl without reading handles and resolving image views, samplers and texture
     // buffers: the buffers are resolved, synchronized and bound as it does.
-    buffer_cache.SetUniformBuffersState(enabled_uniform_buffer_masks, &uniform_buffer_sizes);
+    buffer_cache.SetUniformBuffersState(enabled_uniform_buffer_masks, &uniform_buffer_sizes,
+                                        &uniform_read_blocks);
     {
         Profile::Scope scope{Profile::Zone::ReadHandles};
         for (size_t stage = 0; stage < NUM_STAGES; ++stage) {

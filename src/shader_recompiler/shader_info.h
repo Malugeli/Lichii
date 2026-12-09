@@ -401,6 +401,10 @@ struct Info {
 
     u32 constant_buffer_mask{};
     std::array<u32, MAX_CBUFS> constant_buffer_used_sizes{};
+    /// The 64-byte blocks of each constant buffer's first 4 KiB the shader reads through
+    /// GetCbuf (bit n: bytes [64n, 64n + 64)); all ones when an offset or the buffer index is
+    /// computed. The backend's own reads (storage buffer descriptors) are not in it.
+    std::array<u64, MAX_CBUFS> constant_buffer_read_blocks{};
     u32 nvn_buffer_base{};
     std::bitset<16> nvn_buffer_used{};
 

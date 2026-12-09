@@ -179,6 +179,17 @@ void BufferCache<P>::TickFrame() {
         }
         keep.kept = keep.streamed_binds = keep.verified = keep.mismatches = 0;
         ways.kept = ways.saved = ways.verified = ways.mismatches = 0;
+        if constexpr (!IS_OPENGL && VideoCommon::StreamUniformReusable<Runtime>) {
+            auto& reuse = ActiveUniformReuse();
+            if (ubo_read_ranges && (Nx2Profile::Enabled() || ubo_read_ranges_verify)) {
+                LOG_INFO(HW_GPU,
+                         "Uniform read ranges in 600 frames (EDEN_NX2_UBO_READ_RANGES{}): {} "
+                         "binds copied only the blocks their shader reads, {} KiB left out",
+                         ubo_read_ranges_verify ? ", unread blocks filled with 0xff" : "",
+                         reuse.partial_copies, reuse.skipped_bytes >> 10);
+            }
+            reuse.partial_copies = reuse.skipped_bytes = 0;
+        }
     }
     if (frame_tick % 600 == 0 && !uploaded_buffer_ranges.empty()) {
         for (const auto& [address, size] : uploaded_buffer_ranges) {
@@ -2312,7 +2323,9 @@ void BufferCache<P>::BindHostComputeBuffers() {
 
 template <class P>
 void BufferCache<P>::SetUniformBuffersState(const std::array<u32, NUM_STAGES>& mask,
-                                            const UniformBufferSizes* sizes) {
+                                            const UniformBufferSizes* sizes,
+                                            const UniformBufferReadBlocks* read_blocks) {
+    channel_state->uniform_read_blocks = read_blocks;
     if (channel_state->enabled_uniform_buffer_masks == mask &&
         channel_state->uniform_buffer_sizes == sizes) [[likely]] {
         return;
@@ -3267,6 +3280,13 @@ void BufferCache<P>::BindHostGraphicsUniformBuffer(size_t stage, u32 index, u32 
                              gpu_memory != nullptr && gpu_memory->UsesNativeTiling();
     bool verify_kept = false;
     const bool keep_ways = UniformKeepWaysEnabled() && !native_bank;
+    // EDEN_NX2_UBO_READ_RANGES: the blocks the shader reads, which a stream allocation must hold
+    // to be bound for it (all of them without the switch).
+    u64 need = ~u64{0};
+    if (ubo_read_ranges && channel_state->uniform_read_blocks != nullptr) {
+        need = (*channel_state->uniform_read_blocks)[stage][index] &
+               VideoCommon::uniform_reuse_detail::RangeBlocks(size);
+    }
     if constexpr (!IS_OPENGL && VideoCommon::StreamUniformReusable<Runtime>) {
         // Unnoticed writes would reach a kept bank too: those stream as before.
         // A range with GPU-written list words owed in it streams: they go over the stream
@@ -3277,7 +3297,7 @@ void BufferCache<P>::BindHostGraphicsUniformBuffer(size_t stage, u32 index, u32 
             if (ubo_keep_verify) {
                 // Only the ranges RebindKeptUniform would bind again: the others are streamed.
                 if (VideoCommon::KeptUniformMatches(reuse, runtime, stage, index, device_addr,
-                                                    size)) {
+                                                    size, need)) {
                     ++uniform_keep.verified;
                     verify_kept = true;
                     if (!VideoCommon::KeptUniformHolds<Runtime>(reuse, device_memory, stage, index,
@@ -3291,7 +3311,7 @@ void BufferCache<P>::BindHostGraphicsUniformBuffer(size_t stage, u32 index, u32 
                     }
                 }
             } else if (VideoCommon::RebindKeptUniform(reuse, runtime, stage, index, device_addr,
-                                                      size)) {
+                                                      size, need)) {
                 channel_state->fast_bound_uniform_buffers[stage] |= 1u << binding_index;
                 channel_state->uniform_buffer_binding_sizes[stage][binding_index] = size;
                 ++uniform_keep.kept;
@@ -3305,7 +3325,8 @@ void BufferCache<P>::BindHostGraphicsUniformBuffer(size_t stage, u32 index, u32 
             for (u32 ways = w.valid[stage][index]; ways != 0; ways &= ways - 1) {
                 const u32 way = static_cast<u32>(std::countr_zero(ways));
                 const KeepWay& entry = w.ways[stage][index][way];
-                if (entry.addr != device_addr || entry.size < size || entry.tick != tick) {
+                if (entry.addr != device_addr || entry.size < size || entry.tick != tick ||
+                    (entry.copied & need) != need) {
                     continue;
                 }
                 if (ubo_keep_verify) {
@@ -3406,7 +3427,7 @@ void BufferCache<P>::BindHostGraphicsUniformBuffer(size_t stage, u32 index, u32 
                 u32 kept_size = size;
                 streamed = VideoCommon::BindSmallUniformReusing(
                     ActiveUniformReuse(), runtime, device_memory, stage, index, binding_index,
-                    device_addr, size, ubo_keep_verify, &kept_size);
+                    device_addr, size, ubo_keep_verify, &kept_size, need, ubo_read_ranges_verify);
                 if (streamed) {
                     uniform_keep.clean[stage] |= 1u << index;
                     uniform_keep.ranges[stage][index] = {device_addr, kept_size};

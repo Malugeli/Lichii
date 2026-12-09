@@ -588,6 +588,8 @@ private:
     std::array<u32, NUM_STAGES> handle_cbufs{};
     std::array<u32, 5> enabled_uniform_buffer_masks{};
     VideoCommon::UniformBufferSizes uniform_buffer_sizes{};
+    /// EDEN_NX2_UBO_READ_RANGES: the blocks of each uniform buffer the stage reads
+    VideoCommon::UniformBufferReadBlocks uniform_read_blocks{};
     u32 num_descriptor_entries{};
     /// Set 1 (Shader::IsSeparateTextureArray): its layout and bindings, which stages keep their
     /// large texture arrays there, and the set the draw being configured binds (and the one the

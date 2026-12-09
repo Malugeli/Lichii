@@ -3,7 +3,9 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <concepts>
 #include <cstddef>
 #include <cstdlib>
@@ -64,6 +66,10 @@ public:
         u16 misses{};      ///< Binds in a row whose bytes differed from the slot's last
         u16 direct{};      ///< Binds left that copy without comparing
         u16 direct_cap{DirectBinds};
+        /// The 64-byte blocks of `ref`'s allocation that hold the range's bytes (all ones: every
+        /// block). EDEN_NX2_UBO_READ_RANGES copies only the blocks the shader reads; a later
+        /// bind reuses the allocation only if it holds every block that bind's shader reads.
+        u64 copied{~u64{0}};
         std::array<u8, MaxBytes> bytes{};
     };
 
@@ -75,12 +81,15 @@ public:
                 slot.misses = 0;
                 slot.direct = 0;
                 slot.direct_cap = DirectBinds;
+                slot.copied = ~u64{0};
             }
         }
     }
 
     std::array<std::array<Slot, NumSlots>, NumStages> slots{};
     std::array<u8, MaxBytes> scratch{};
+    u64 partial_copies{}; ///< EDEN_NX2_UBO_READ_RANGES: binds that copied only the read blocks
+    u64 skipped_bytes{};  ///< and the bytes they left out
 };
 
 template <class Ref>
@@ -166,6 +175,47 @@ template <class DeviceMemory>
     return std::memcmp(a, b, size) == 0;
 }
 
+/// The blocks of a `size`-byte range (bit n: bytes [64n, 64n + 64)).
+[[nodiscard]] inline u64 RangeBlocks(u32 size) noexcept {
+    const u32 blocks = (size + 63) / 64;
+    return blocks >= 64 ? ~u64{0} : (u64{1} << blocks) - 1;
+}
+
+inline void SmallBytesCopy(u8* dst, const u8* src, u32 size) noexcept;
+
+/// Copies the blocks of `need` (EDEN_NX2_UBO_READ_RANGES) or, when they are every block of the
+/// range, all of it. `poison` fills the blocks left out with 0xff (the verify: a read of one
+/// shows). Returns what the destination holds, for Slot::copied.
+template <class Reuse>
+u64 CopyReadBlocks(Reuse& reuse, u8* dst, const u8* src, u32 size, u64 need, bool poison) {
+    const u64 all = RangeBlocks(size);
+    need &= all;
+    if (need == all) {
+        SmallBytesCopy(dst, src, size);
+        return ~u64{0};
+    }
+    ++reuse.partial_copies;
+    for (u64 left = all; left != 0;) {
+        const u32 first = static_cast<u32>(std::countr_zero(left));
+        const bool read = ((need >> first) & 1) != 0;
+        // The run of blocks from `first` with the same answer
+        const u64 run_bits = (read ? ~need : need) & left & ~((u64{1} << first) - 1);
+        const u32 end_block = run_bits == 0 ? 64 : static_cast<u32>(std::countr_zero(run_bits));
+        const u32 begin = first * 64;
+        const u32 end = (std::min)(end_block * 64, size);
+        if (read) {
+            std::memcpy(dst + begin, src + begin, end - begin);
+        } else {
+            reuse.skipped_bytes += end - begin;
+            if (poison) {
+                std::memset(dst + begin, 0xff, end - begin);
+            }
+        }
+        left &= end_block >= 64 ? 0 : ~((u64{1} << end_block) - 1);
+    }
+    return need;
+}
+
 inline void SmallBytesCopy(u8* dst, const u8* src, u32 size) noexcept {
 #ifdef ARCHITECTURE_x86_64
     if (size <= 256) [[likely]] {
@@ -210,7 +260,9 @@ template <class Runtime, class DeviceMemory, class Reuse>
 [[nodiscard]] bool BindUniformSlotReusing(Reuse& reuse, typename Reuse::Slot& slot,
                                           Runtime& runtime, DeviceMemory& device_memory,
                                           size_t bind_stage, u32 binding_index, u64 device_addr,
-                                          u32 size, bool verify_keeps, u32* kept_size) {
+                                          u32 size, bool verify_keeps, u32* kept_size, u64 need,
+                                          bool poison) {
+    need &= RangeBlocks(size);
     const u8* const direct_ptr = DirectUniformPointer(device_memory, device_addr, size);
     if (slot.direct != 0) {
         // Keeps use the allocation, not its CPU copy. The next comparison and the verifier
@@ -227,11 +279,12 @@ template <class Runtime, class DeviceMemory, class Reuse>
         slot.size = size;
         const std::span<u8> span = runtime.BindMappedUniformBuffer(bind_stage, binding_index, size);
         if (direct_ptr != nullptr) [[likely]] {
-            SmallBytesCopy(span.data(), direct_ptr, size);
+            slot.copied = CopyReadBlocks(reuse, span.data(), direct_ptr, size, need, poison);
         } else if (snapshot) {
-            SmallBytesCopy(span.data(), slot.bytes.data(), size);
+            slot.copied = CopyReadBlocks(reuse, span.data(), slot.bytes.data(), size, need, poison);
         } else {
             device_memory.ReadBlockUnsafe(device_addr, span.data(), size);
+            slot.copied = ~u64{0};
         }
         slot.ref = runtime.LastStreamUniformRef();
         slot.tick = runtime.CurrentTick();
@@ -243,7 +296,7 @@ template <class Runtime, class DeviceMemory, class Reuse>
     if (direct_ptr != nullptr) [[likely]] {
         const bool same_bytes =
             slot.size >= size && SmallBytesEqual(slot.bytes.data(), direct_ptr, size);
-        if (same_bytes && slot.tick == runtime.CurrentTick()) {
+        if (same_bytes && slot.tick == runtime.CurrentTick() && (slot.copied & need) == need) {
             slot.misses = 0;
             slot.direct_cap = Reuse::DirectBinds;
             if (slot.device_addr != device_addr) {
@@ -262,7 +315,7 @@ template <class Runtime, class DeviceMemory, class Reuse>
             SmallBytesCopy(slot.bytes.data(), direct_ptr, size);
         }
         const std::span<u8> span = runtime.BindMappedUniformBuffer(bind_stage, binding_index, size);
-        SmallBytesCopy(span.data(), direct_ptr, size);
+        slot.copied = CopyReadBlocks(reuse, span.data(), direct_ptr, size, need, poison);
         slot.ref = runtime.LastStreamUniformRef();
         slot.tick = runtime.CurrentTick();
         slot.device_addr = device_addr;
@@ -289,7 +342,7 @@ template <class Runtime, class DeviceMemory, class Reuse>
 
     const bool same_bytes =
         slot.size >= size && std::memcmp(slot.bytes.data(), scratch, size) == 0;
-    if (same_bytes && slot.tick == runtime.CurrentTick()) {
+    if (same_bytes && slot.tick == runtime.CurrentTick() && (slot.copied & need) == need) {
         slot.misses = 0;
         slot.direct_cap = Reuse::DirectBinds;
         if (slot.device_addr != device_addr) {
@@ -303,7 +356,7 @@ template <class Runtime, class DeviceMemory, class Reuse>
         return true;
     }
     const std::span<u8> span = runtime.BindMappedUniformBuffer(bind_stage, binding_index, size);
-    std::memcpy(span.data(), scratch, size);
+    slot.copied = CopyReadBlocks(reuse, span.data(), scratch, size, need, poison);
     slot.ref = runtime.LastStreamUniformRef();
     // After the allocation: the tick the stream region is tagged with is the one current now.
     slot.tick = runtime.CurrentTick();
@@ -342,7 +395,8 @@ template <class Runtime, class DeviceMemory>
 [[nodiscard]] bool BindSmallUniformReusing(
     UniformStreamReuse<typename Runtime::StreamUniformRef>& reuse, Runtime& runtime,
     DeviceMemory& device_memory, size_t stage, u32 index, u32 binding_index, u64 device_addr,
-    u32 size, bool verify_keeps, u32* kept_size = nullptr) {
+    u32 size, bool verify_keeps, u32* kept_size = nullptr, u64 need = ~u64{0},
+    bool poison = false) {
     using Reuse = UniformStreamReuse<typename Runtime::StreamUniformRef>;
     if (size == 0 || size > Reuse::MaxBytes || stage >= Reuse::NumStages ||
         index >= Reuse::NumSlots) {
@@ -350,7 +404,7 @@ template <class Runtime, class DeviceMemory>
     }
     return uniform_reuse_detail::BindUniformSlotReusing(
         reuse, reuse.slots[stage][index], runtime, device_memory, stage, binding_index, device_addr,
-        size, verify_keeps, kept_size);
+        size, verify_keeps, kept_size, need, poison);
 }
 
 template <class Runtime, class DeviceMemory>
@@ -367,15 +421,16 @@ template <class Runtime, class DeviceMemory>
 template <class Runtime>
 [[nodiscard]] bool KeptUniformMatches(
     const UniformStreamReuse<typename Runtime::StreamUniformRef>& reuse, Runtime& runtime,
-    size_t stage, u32 index, u64 device_addr, u32 size) {
+    size_t stage, u32 index, u64 device_addr, u32 size, u64 need = ~u64{0}) {
     using Reuse = UniformStreamReuse<typename Runtime::StreamUniformRef>;
     if (size == 0 || size > Reuse::MaxBytes || stage >= Reuse::NumStages ||
         index >= Reuse::NumSlots) {
         return false;
     }
     const typename Reuse::Slot& slot = reuse.slots[stage][index];
+    need &= uniform_reuse_detail::RangeBlocks(size);
     return slot.size >= size && slot.device_addr == device_addr &&
-           slot.tick == runtime.CurrentTick();
+           slot.tick == runtime.CurrentTick() && (slot.copied & need) == need;
 }
 
 template <class Runtime>
@@ -390,8 +445,8 @@ template <class Runtime>
 template <class Runtime>
 [[nodiscard]] bool RebindKeptUniform(
     const UniformStreamReuse<typename Runtime::StreamUniformRef>& reuse, Runtime& runtime,
-    size_t stage, u32 index, u64 device_addr, u32 size) {
-    if (!KeptUniformMatches(reuse, runtime, stage, index, device_addr, size)) {
+    size_t stage, u32 index, u64 device_addr, u32 size, u64 need = ~u64{0}) {
+    if (!KeptUniformMatches(reuse, runtime, stage, index, device_addr, size, need)) {
         return false;
     }
     const auto& slot = reuse.slots[stage][index];

@@ -38,6 +38,7 @@ void AddRegisterIndexedLdc(Info& info) {
 
         // The shader can use any possible access size
         info.constant_buffer_used_sizes[i] = 0x10'000;
+        info.constant_buffer_read_blocks[i] = ~u64{0};
     }
 }
 
@@ -549,10 +550,18 @@ void VisitUsages(Info& info, IR::Inst& inst) {
             AddConstantBufferDescriptor(info, index.U32(), 1);
             u32 element_size = GetElementSize(info.used_constant_buffer_types, inst.GetOpcode());
             u32& size{info.constant_buffer_used_sizes[index.U32()]};
+            u64& blocks{info.constant_buffer_read_blocks[index.U32()]};
             if (offset.IsImmediate()) {
                 size = Common::AlignUp((std::max)(size, offset.U32() + element_size), 16u);
+                // The bytes read, widened to the aligned vec4 a backend may load them through.
+                const u32 begin{offset.U32() & ~15u};
+                const u32 end{Common::AlignUp(offset.U32() + element_size, 16u)};
+                for (u32 block = begin / 64; block < 64 && block * 64 < end; ++block) {
+                    blocks |= u64{1} << block;
+                }
             } else {
                 size = 0x10'000;
+                blocks = ~u64{0};
             }
         } else {
             AddRegisterIndexedLdc(info);

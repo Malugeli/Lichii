@@ -140,6 +140,9 @@ static_assert(NUM_GRAPHICS_UNIFORM_BUFFERS <= 32, "fast bitmask must fit u32");
 
 using UniformBufferSizes = std::array<std::array<u32, NUM_GRAPHICS_UNIFORM_BUFFERS>, NUM_STAGES>;
 using ComputeUniformBufferSizes = std::array<u32, NUM_COMPUTE_UNIFORM_BUFFERS>;
+/// EDEN_NX2_UBO_READ_RANGES: the 64-byte blocks of each graphics uniform buffer's first 4 KiB the
+/// stage's shader reads (Shader::Info::constant_buffer_read_blocks and the backend's reads).
+using UniformBufferReadBlocks = std::array<std::array<u64, NUM_GRAPHICS_UNIFORM_BUFFERS>, NUM_STAGES>;
 
 enum class ObtainBufferSynchronize : u32 {
     NoSynchronize = 0,
@@ -216,6 +219,7 @@ public:
     u32 enabled_compute_uniform_buffer_mask = 0;
 
     const UniformBufferSizes* uniform_buffer_sizes{};
+    const UniformBufferReadBlocks* uniform_read_blocks{};
     const ComputeUniformBufferSizes* compute_uniform_buffer_sizes{};
 
     std::array<u64, NUM_STAGES> enabled_storage_buffers{};
@@ -446,7 +450,8 @@ public:
     void BindHostComputeBuffers();
 
     void SetUniformBuffersState(const std::array<u32, NUM_STAGES>& mask,
-                                const UniformBufferSizes* sizes);
+                                const UniformBufferSizes* sizes,
+                                const UniformBufferReadBlocks* read_blocks = nullptr);
 
     void SetComputeUniformBufferState(u32 mask, const ComputeUniformBufferSizes* sizes);
 
@@ -1166,6 +1171,19 @@ private:
     }
     /// EDEN_NX2_UBO_KEEP_VERIFY=1: binds what a keep would skip the original way and logs where
     /// guest memory changed.
+    /// EDEN_NX2_UBO_READ_RANGES=1: a small uniform buffer streamed for a draw gets only the
+    /// 64-byte blocks its shader reads (UniformBufferReadBlocks); an allocation is bound again only
+    /// for a shader whose blocks it holds. EDEN_NX2_UBO_READ_RANGES_VERIFY=1 (turns it on) fills
+    /// the blocks left out with 0xff, so a read the blocks missed shows in the image (compare a
+    /// frame dump with a run without the switch).
+    const bool ubo_read_ranges_verify = [] {
+        const char* const value = std::getenv("EDEN_NX2_UBO_READ_RANGES_VERIFY");
+        return value != nullptr && value[0] == '1';
+    }();
+    const bool ubo_read_ranges = [this] {
+        const char* const value = std::getenv("EDEN_NX2_UBO_READ_RANGES");
+        return ubo_read_ranges_verify || (value != nullptr && value[0] == '1');
+    }();
     const bool ubo_keep_verify = [] {
         const char* const value = std::getenv("EDEN_NX2_UBO_KEEP_VERIFY");
         return value != nullptr && value[0] == '1';
@@ -1246,6 +1264,7 @@ private:
     struct KeepWay {
         DAddr addr{};
         u32 size{};
+        u64 copied{~u64{0}}; ///< The 64-byte blocks the allocation holds (UBO_READ_RANGES)
         u64 tick{};
         u64 hash{}; ///< of the bytes streamed, with EDEN_NX2_UBO_KEEP_VERIFY
         typename KeepRefType<Runtime>::type ref{};
@@ -1302,6 +1321,7 @@ private:
             w.ways[stage][index][way] = KeepWay{
                 .addr = addr,
                 .size = size,
+                .copied = slot.copied,
                 .tick = slot.tick,
                 .hash = ubo_keep_verify ? VideoCommon::KeptBytesHash(slot.bytes.data(), size) : 0,
                 .ref = slot.ref,
