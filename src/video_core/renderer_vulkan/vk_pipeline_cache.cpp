@@ -446,6 +446,142 @@ Shader::RuntimeInfo MakeRuntimeInfo(std::span<const Shader::IR::Program> program
     return info;
 }
 
+/// EDEN_NX2_KEY_CANON=1: CanonicalizeKey on every runtime key and on the keys of the cache v2
+/// records at boot.
+bool KeyCanonEnabled() {
+    static const bool enabled = std::getenv("EDEN_NX2_KEY_CANON") != nullptr;
+    return enabled;
+}
+
+/// Zeroes the key fields neither GraphicsPipeline::MakePipeline nor MakeRuntimeInfo reads in the
+/// key's state, so draws differing only in them share one pipeline. Each rule mirrors the
+/// condition under which its field is read there; the device conditions match the key's, as
+/// KeyFitsDevice keeps only such keys.
+void CanonicalizeKey(GraphicsPipelineCacheKey& key, const Device& device) {
+    FixedPipelineState& state = key.state;
+    const bool eds3_enables = state.extended_dynamic_state_3_enables != 0;
+    // Program slots 2 and 3 (tessellation control and evaluation; a task pipeline's mesh program)
+    const bool has_tess = key.unique_hashes[2] != 0 || key.unique_hashes[3] != 0;
+    if (!has_tess) {
+        // Only the evaluation stage's runtime info and pTessellationState read them, and Vulkan
+        // ignores that state without tessellation stages.
+        state.tessellation_primitive.Assign(0);
+        state.tessellation_spacing.Assign(0);
+        state.tessellation_clockwise.Assign(0);
+        state.patch_control_points_minus_one.Assign(0);
+    }
+    // VK_DYNAMIC_STATE_DEPTH_BOUNDS is in every pipeline's dynamic state
+    state.depth_bounds_min = 0;
+    state.depth_bounds_max = 0;
+    if (!device.IsNvViewportSwizzleSupported()) {
+        state.viewport_swizzles = {};
+    }
+    if (!device.IsExtConservativeRasterizationSupported() ||
+        (eds3_enables && device.SupportsDynamicState3ConservativeRasterizationMode())) {
+        state.conservative_raster_enable.Assign(0);
+    }
+    if (eds3_enables && device.SupportsDynamicState3AlphaToCoverageEnable()) {
+        state.alpha_to_coverage_enabled.Assign(0);
+    }
+    if (!device.SupportsAlphaToOne() ||
+        (eds3_enables && device.SupportsDynamicState3AlphaToOneEnable())) {
+        state.alpha_to_one_enabled.Assign(0);
+    }
+    // The line state is chained only for line list and strip input topologies; with programs in
+    // the tessellation slots the input topology may differ from the key's, so it counts as chained.
+    const VkPrimitiveTopology topology = MaxwellToVK::PrimitiveTopology(device, state.topology);
+    const bool line_state = device.IsExtLineRasterizationSupported() &&
+                            (has_tess || topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ||
+                             topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP);
+    if (!line_state || !device.SupportsSmoothLines() ||
+        (eds3_enables && device.SupportsDynamicState3LineRasterizationMode())) {
+        state.smooth_lines.Assign(0);
+    }
+    auto& dynamic = state.dynamic_state;
+    const bool stipple = line_state && device.SupportsStippledRectangularLines();
+    if (!stipple) {
+        dynamic.line_stipple_enable.Assign(0);
+    }
+    if (!stipple || (dynamic.line_stipple_enable == 0 &&
+                     !(eds3_enables && device.SupportsDynamicState3LineStippleEnable()))) {
+        state.line_stipple_factor = 0;
+        state.line_stipple_pattern = 0;
+    }
+    // logicOp is ignored while logicOpEnable is false
+    if (!state.extended_dynamic_state_2_logic_op && dynamic.logic_op_enable == 0 &&
+        !(eds3_enables && device.SupportsDynamicState3LogicOpEnable())) {
+        dynamic.logic_op.Assign(0);
+    }
+    if (!state.extended_dynamic_state) {
+        if (dynamic.cull_enable == 0) {
+            dynamic.cull_face.Assign(0); // cullMode is NONE
+        }
+        if (state.depth_enabled == 0) {
+            // The render pass has no depth/stencil attachment, so pDepthStencilState is ignored
+            const u32 front_face = dynamic.front_face.Value();
+            dynamic.raw2 = 0;
+            dynamic.front_face.Assign(front_face);
+        } else {
+            if (dynamic.depth_test_enable == 0) {
+                // depthCompareOp is ALWAYS, and a disabled test writes no depth
+                dynamic.depth_test_func.Assign(0);
+                dynamic.depth_write_enable.Assign(0);
+            }
+            if (dynamic.stencil_enable == 0) {
+                dynamic.front.action_stencil_fail.Assign(0);
+                dynamic.front.action_depth_fail.Assign(0);
+                dynamic.front.action_depth_pass.Assign(0);
+                dynamic.front.test_func.Assign(0);
+                dynamic.back.action_stencil_fail.Assign(0);
+                dynamic.back.action_depth_fail.Assign(0);
+                dynamic.back.action_depth_pass.Assign(0);
+                dynamic.back.test_func.Assign(0);
+            }
+            if (!device.IsDepthBoundsSupported()) {
+                dynamic.depth_bounds_enable.Assign(0);
+            }
+        }
+    }
+    if (!state.extended_dynamic_state_3_blend) {
+        for (size_t index = 0; index < Maxwell::NumRenderTargets; ++index) {
+            auto& attachment = state.attachments[index];
+            const auto rt_format = static_cast<Tegra::RenderTargetFormat>(state.color_formats[index]);
+            if (rt_format == Tegra::RenderTargetFormat::NONE) {
+                // VK_ATTACHMENT_UNUSED in the render pass, or past the blend state's attachments
+                attachment.raw = 0;
+                continue;
+            }
+            const auto format = VideoCore::Surface::TryPixelFormatFromRenderTargetFormat(rt_format);
+            const bool integer = format && VideoCore::Surface::IsPixelFormatInteger(*format);
+            const bool no_writes = (attachment.raw & 0xf) == 0;
+            if (attachment.enable == 0 || integer || no_writes) {
+                // Blending is disabled (integer targets) or writes nothing: keep the write mask
+                attachment.raw &= 0xf;
+            }
+        }
+    }
+    if (!state.dynamic_vertex_input) {
+        // Disabled attributes are skipped by the vertex input state, CastAttributeType and
+        // static_vertex_reads; bindings no enabled attribute reads feed no attribute.
+        u32 used_bindings = 0;
+        for (auto& attribute : state.attributes) {
+            if (attribute.enabled == 0) {
+                attribute.raw = 0;
+            } else {
+                used_bindings |= 1U << attribute.buffer.Value();
+            }
+        }
+        for (size_t binding = 0; binding < Maxwell::NumVertexArrays; ++binding) {
+            if (((used_bindings >> binding) & 1) == 0) {
+                state.binding_divisors[binding] = 0;
+                state.vertex_strides[binding] = 0;
+            }
+        }
+        // Unread without dynamic vertex input (binding_divisors says which bindings are instanced)
+        state.enabled_divisors = 0;
+    }
+}
+
 /// SPIR-V emission of run-time pipelines: graphics on the GPU thread, graphics on workers and
 /// compute on workers (shader cache v2)
 std::array<std::atomic<std::chrono::nanoseconds::rep>, 3> runtime_spirv_ns{};
@@ -1220,6 +1356,9 @@ GraphicsPipeline* PipelineCache::CurrentGraphicsPipeline(bool key_unchanged) {
         maxwell3d->dirty.flags[Dirty::VertexInput] = true;
     }
     graphics_key.state.Refresh(*maxwell3d, dynamic_features);
+    if (KeyCanonEnabled()) {
+        CanonicalizeKey(graphics_key, device);
+    }
     if (mesh_draw) {
         // Before the transitions, which hold the lender's key
         if (!mesh_vertex_inputs_seeded) {
@@ -5787,6 +5926,33 @@ void PipelineCache::LoadPipelinesV2(u64 title_id,
                                        ? std::numeric_limits<size_t>::max()
                                        : kept_pipelines - std::min(kept_pipelines, boot_used);
     size_t queued_spare = 0;
+    // EDEN_NX2_KEY_CANON: records whose canonical keys are equal build one pipeline, used when
+    // any of them was used, at its most recent age.
+    const bool canon = KeyCanonEnabled();
+    std::unordered_set<u64> canon_raw_keys;
+    size_t canon_fitting = 0;
+    size_t canon_keys = 0;
+    if (canon && build_at_boot && !used_pipelines.empty()) {
+        for (const CacheV2::LogRecord* const planned : plan) {
+            if (planned->kind != RecordKind::Graphics) {
+                continue;
+            }
+            auto key = PipelineRecordKey<GraphicsPipelineCacheKey>(planned->payload);
+            if (!key || !KeyFitsDevice(*key)) {
+                continue;
+            }
+            const auto used = used_pipelines.find(key->Hash());
+            if (used == used_pipelines.end()) {
+                continue;
+            }
+            const u8 age = used->second;
+            CanonicalizeKey(*key, device);
+            const auto [it, added] = used_pipelines.try_emplace(key->Hash(), age);
+            if (!added) {
+                it->second = std::min(it->second, age);
+            }
+        }
+    }
     for (const CacheV2::LogRecord* const planned : plan) {
         const CacheV2::LogRecord& record = *planned;
         if (stop_loading.stop_requested()) {
@@ -5810,7 +5976,7 @@ void PipelineCache::LoadPipelinesV2(u64 title_id,
             continue;
         }
         ++graphics_records;
-        const auto key = PipelineRecordKey<GraphicsPipelineCacheKey>(record.payload);
+        auto key = PipelineRecordKey<GraphicsPipelineCacheKey>(record.payload);
         if (!key) {
             unreadable(record, "Graphics pipeline record without a key");
             continue;
@@ -5820,10 +5986,16 @@ void PipelineCache::LoadPipelinesV2(u64 title_id,
         if (!KeyFitsDevice(*key)) {
             continue;
         }
+        if (canon) {
+            ++canon_fitting;
+            canon_raw_keys.insert(key->Hash());
+            CanonicalizeKey(*key, device);
+        }
         const u64 hash = key->Hash();
         if (!disk_pipelines.insert(hash).second) {
             continue;
         }
+        ++canon_keys;
         if (!build_at_boot) {
             ++skipped_pipelines;
             continue;
@@ -5850,6 +6022,13 @@ void PipelineCache::LoadPipelinesV2(u64 title_id,
         }
         ++skipped_pipelines;
         skipped_graphics.emplace_back(index, *key);
+    }
+    if (canon) {
+        LOG_INFO(Render_Vulkan,
+                 "EDEN_NX2_KEY_CANON: {} graphics records read, {} fit the device with {} "
+                 "distinct keys, {} distinct canonical keys ({} collapsed)",
+                 graphics_records, canon_fitting, canon_raw_keys.size(), canon_keys,
+                 canon_raw_keys.size() - std::min(canon_raw_keys.size(), canon_keys));
     }
 
     // Older sessions' used pipelines and the skipped records go to the background prebuild, which
