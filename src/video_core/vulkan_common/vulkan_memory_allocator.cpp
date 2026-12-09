@@ -79,7 +79,7 @@ void NoteImageFreed(VmaAllocator allocator, VmaAllocation allocation) noexcept {
 namespace {
 
 // Why VMA gives an image memory of its own (vkAllocateMemory on the calling thread, with
-// dedicated info the memory reserve can't serve). Unknown: not asked (EDEN_NX2_IMAGE_POOL=0).
+// dedicated info the memory reserve can't serve). Unknown: not asked (EDEN_NX2_IMAGE_MEMORY_POOL=0).
 enum DedicatedReason : u32 {
     DedicatedUnknown,
     DedicatedRequired,
@@ -316,7 +316,7 @@ MemoryAllocator::MemoryAllocator(const Device &device_)
     // memory reserve keeps and makes ahead (Device's InitMemoryReserve): an area's first frames
     // made render targets and decode images each with its own vkAllocateMemory (dedicated info,
     // never served by the reserve). Discrete GPUs only: the pools keep an empty block each.
-    const char* const level = std::getenv("EDEN_NX2_IMAGE_POOL");
+    const char* const level = std::getenv("EDEN_NX2_IMAGE_MEMORY_POOL");
     image_pool_level = level != nullptr && level[0] != '\0'
                            ? static_cast<u32>(std::strtoul(level, nullptr, 10))
                            : 1;
@@ -332,7 +332,7 @@ MemoryAllocator::MemoryAllocator(const Device &device_)
     if (device.IsIntegrated() || device_image_requirements == nullptr) {
         image_pool_level = 0;
     }
-    LOG_INFO(Render_Vulkan, "Image pools: level {} (EDEN_NX2_IMAGE_POOL)", image_pool_level);
+    LOG_INFO(Render_Vulkan, "Image pools: level {} (EDEN_NX2_IMAGE_MEMORY_POOL)", image_pool_level);
 }
 
 MemoryAllocator::~MemoryAllocator() = default;

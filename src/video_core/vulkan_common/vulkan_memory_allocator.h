@@ -114,7 +114,7 @@ void NoteImageFreed(VmaAllocator allocator, VmaAllocation allocation) noexcept;
         MemoryAllocator(const MemoryAllocator &) = delete;
 
         /// `dedicated`: kept out of the shared blocks (short-lived images would leave holes
-        /// there): own device memory, or with EDEN_NX2_IMAGE_POOL the image pools.
+        /// there): own device memory, or with EDEN_NX2_IMAGE_MEMORY_POOL the image pools.
         vk::Image CreateImage(const VkImageCreateInfo &ci, bool dedicated = false) const;
 
         /// Returns a backed image, or a null image when memory is unavailable.
@@ -201,7 +201,7 @@ void NoteImageFreed(VmaAllocator allocator, VmaAllocation allocation) noexcept;
                                 VkDeviceSize min_alignment, vk::Buffer &buffer) const;
 
         /// The image pool for an image VMA would give memory of its own though the driver
-        /// doesn't require it (EDEN_NX2_IMAGE_POOL), or null. reason: why it would be dedicated.
+        /// doesn't require it (EDEN_NX2_IMAGE_MEMORY_POOL), or null. reason: why it would be dedicated.
         VmaPool ImagePool(const VkImageCreateInfo& ci, const VmaAllocationCreateInfo& alloc_ci,
                           bool dedicated, u32& reason) const;
 
@@ -233,7 +233,8 @@ void NoteImageFreed(VmaAllocator allocator, VmaAllocation allocation) noexcept;
         mutable std::mutex buffer_type_mutex;
         /// Memory type of device-local buffers by usage and flags (CreateBufferInSeparatePool).
         mutable std::unordered_map<u64, u32> buffer_memory_types;
-        /// EDEN_NX2_IMAGE_POOL: 0 off, 1 (default) images VMA alone would make dedicated (over
+        /// EDEN_NX2_IMAGE_MEMORY_POOL (not EDEN_NX2_IMAGE_POOL, the texture cache's pool of
+        /// destroyed images): 0 off, 1 (default) images VMA alone would make dedicated (over
         /// half a 16 MiB block, or asked for), 2 also those the driver prefers dedicated.
         u32 image_pool_level{};
         PFN_vkGetDeviceImageMemoryRequirements device_image_requirements{};
