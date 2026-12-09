@@ -1608,11 +1608,20 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
     const bool verify_kept = verify_views && delta_holds;
     verify_vertex_input = verify_kept;
     // Every draw keeps the uniform buffers no write reached since they were streamed.
-    if (!fast_draw_on && FastDraw::UniformDeltaEnabled()) {
+    // EDEN_NX2_UBO_KEEP_WIDE=1: with full fast draws off and the uniform delta on (draws go
+    // unlent), a lent draw keeps uniforms as TryUnlendDraw does, instead of dropping every keep.
+    static const bool keep_wide = [] {
+        const char* const value = std::getenv("EDEN_NX2_UBO_KEEP_WIDE");
+        return value != nullptr && value[0] == '1';
+    }();
+    const bool uniform_delta = !fast_draw_on && FastDraw::UniformDeltaEnabled();
+    if (uniform_delta) {
         FastDraw::TakeDelta(taken_delta);
     }
-    buffer_cache.BeginGraphicsUniforms(fast_draw_on && !uniform_writes_lost ? &taken_delta
-                                                                            : nullptr);
+    buffer_cache.BeginGraphicsUniforms((fast_draw_on || (keep_wide && uniform_delta)) &&
+                                               !uniform_writes_lost
+                                           ? &taken_delta
+                                           : nullptr);
     uniform_writes_lost = taken_delta_unconsumed = false;
     std::optional<GraphicsPipeline::PreparedBinding> prepared;
     std::optional<GraphicsPipeline::PreparedBinding>* output = nullptr;

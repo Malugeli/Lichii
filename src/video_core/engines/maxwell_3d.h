@@ -3328,6 +3328,41 @@ public:
         return method < Regs::NUM_REGS &&
                (kFastDrawParamTable[method] & VideoCommon::Nx2FastDraw::DynamicStateMask()) != 0;
     }
+    /// EDEN_NX2_FAST_DRAW_UNUSED_RT=1: whether `method` is the layer count word (depth, volume)
+    /// of a render target that `rt_control` neither counts nor maps, so a draw's framebuffer does
+    /// not read it. Writing it then doesn't end draw reuse (Ocarina of Time writes rt[5] and
+    /// rt[1]'s word between draws, ~10k breaks a second). Its dirty flags are still raised, so
+    /// the next full draw and every clear read the new value; a write to rt_control that brings
+    /// the target in changes rt_control and breaks as before.
+    static bool IsUnusedRenderTargetLayers(u32 method, u32 rt_control) noexcept {
+        constexpr u32 rt_base = static_cast<u32>(MAXWELL3D_REG_INDEX(rt));
+        constexpr u32 rt_words = static_cast<u32>(sizeof(Regs::RenderTargetConfig) / sizeof(u32));
+        constexpr u32 layers_word = 6; // after address_high, address_low, width, height, format, tile_mode
+        const u32 offset = method - rt_base;
+        if (offset >= static_cast<u32>(Regs::NumRenderTargets) * rt_words ||
+            offset % rt_words != layers_word || !UnusedRenderTargetSwitch()) {
+            return false;
+        }
+        const u32 target = offset / rt_words;
+        const u32 targets = static_cast<u32>(Regs::NumRenderTargets);
+        const u32 count = (rt_control & 0xfU) < targets ? (rt_control & 0xfU) : targets;
+        if (target < count) {
+            return false;
+        }
+        for (u32 index = 0; index < count; ++index) {
+            if (((rt_control >> (4 + 3 * index)) & 7U) == target) {
+                return false;
+            }
+        }
+        return true;
+    }
+    static bool UnusedRenderTargetSwitch() noexcept {
+        static const bool on = [] {
+            const char* const value = std::getenv("EDEN_NX2_FAST_DRAW_UNUSED_RT");
+            return value != nullptr && value[0] == '1';
+        }();
+        return on;
+    }
     /// Methods fast draw records as light changes (constant buffer data and binds).
     static bool IsFastDrawDeltaMethod(u32 method);
     /// A vertex stream's address, size or limit (not its stride or enable).
@@ -3381,7 +3416,9 @@ private:
         }
         // A changed register that doesn't only parameterize the next draw ends fast draw reuse.
         if (!IsConstantBufferData && VideoCommon::Nx2FastDraw::Enabled() &&
-            regs.reg_array[method] != argument && !IsFastDrawParameter(method)) {
+            regs.reg_array[method] != argument && !IsFastDrawParameter(method) &&
+            !IsUnusedRenderTargetLayers(method,
+                                        regs.reg_array[MAXWELL3D_REG_INDEX(rt_control)])) {
             VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::Register, method);
         }
         regs.reg_array[method] = argument;

@@ -1114,6 +1114,7 @@ private:
         }
         UniformKeep& keep = uniform_keep;
         const DAddr write_end = device_addr + size;
+        DropKeepWays(device_addr, write_end);
         // Clear overlapping kept slots immediately so mid-draw GPU writes (e.g. transform
         // feedback or an earlier stage's SSBO before a later stage's UBO) invalidate before
         // the next BindHostGraphicsUniformBuffer, without overflowing memory_writes.
@@ -1183,6 +1184,120 @@ private:
     std::unordered_map<size_t, std::unique_ptr<UniformReuse>> channel_uniform_reuse;
     UniformReuse* active_uniform_reuse{};
     size_t active_uniform_reuse_channel{~size_t{0}};
+
+    /// EDEN_NX2_UBO_KEEP_WAYS=1: uniform keeps for more than a slot's latest range. When a kept
+    /// slot streams another range, its previous range and stream allocation go to one of the
+    /// slot's ways; a later bind of that range in the same command buffer binds the allocation
+    /// again (a slot that alternates between per-object buffers, A B A B). A way holds while
+    /// nothing wrote its range: every write that clears a keep's clean bit for its range clears
+    /// the ways it overlaps, and whatever drops every keep drops every way. Binds don't clear
+    /// ways: a bind writes no memory, and a way is matched by its address.
+    static bool UniformKeepWaysEnabled() {
+        static const bool on = [] {
+            const char* const value = std::getenv("EDEN_NX2_UBO_KEEP_WAYS");
+            return value != nullptr && value[0] == '1';
+        }();
+        return on;
+    }
+    template <class R>
+    struct KeepRefType {
+        using type = u8;
+    };
+    template <class R>
+        requires VideoCommon::StreamUniformReusable<R>
+    struct KeepRefType<R> {
+        using type = typename R::StreamUniformRef;
+    };
+    static constexpr u32 NumKeepWays = 4;
+    struct KeepWay {
+        DAddr addr{};
+        u32 size{};
+        u64 tick{};
+        u64 hash{}; ///< of the bytes streamed, with EDEN_NX2_UBO_KEEP_VERIFY
+        typename KeepRefType<Runtime>::type ref{};
+    };
+    struct UniformKeepWays {
+        std::array<std::array<std::array<KeepWay, NumKeepWays>, NUM_GRAPHICS_UNIFORM_BUFFERS>,
+                   NUM_STAGES>
+            ways{};
+        /// Per slot: a bit per valid way.
+        std::array<std::array<u8, NUM_GRAPHICS_UNIFORM_BUFFERS>, NUM_STAGES> valid{};
+        std::array<std::array<u8, NUM_GRAPHICS_UNIFORM_BUFFERS>, NUM_STAGES> next{};
+        /// Per stage: a bit per slot with a valid way.
+        std::array<u32, NUM_STAGES> slots{};
+        u64 kept{};
+        u64 saved{};
+        u64 verified{};
+        u64 mismatches{};
+    } uniform_keep_ways;
+
+    void DropKeepWays() noexcept {
+        UniformKeepWays& w = uniform_keep_ways;
+        for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
+            for (u32 mask = w.slots[stage]; mask != 0; mask &= mask - 1) {
+                w.valid[stage][std::countr_zero(mask)] = 0;
+            }
+            w.slots[stage] = 0;
+        }
+    }
+    /// Saves the kept range of (stage, index) and the stream allocation holding it to a way of
+    /// the slot (replacing a way of the same range, or else the oldest).
+    void SaveKeepWay(size_t stage, u32 index) {
+        if constexpr (VideoCommon::StreamUniformReusable<Runtime>) {
+            const auto [addr, size] = uniform_keep.ranges[stage][index];
+            const auto& slot = ActiveUniformReuse().slots[stage][index];
+            if (slot.device_addr != addr || slot.size < size || slot.size == 0 ||
+                slot.tick != runtime.CurrentTick()) {
+                return;
+            }
+            UniformKeepWays& w = uniform_keep_ways;
+            u8& valid = w.valid[stage][index];
+            u32 way = w.next[stage][index];
+            bool replaced = false;
+            for (u32 ways = valid; ways != 0; ways &= ways - 1) {
+                const u32 used = static_cast<u32>(std::countr_zero(ways));
+                if (w.ways[stage][index][used].addr == addr) {
+                    way = used;
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced) {
+                w.next[stage][index] = static_cast<u8>((way + 1) % NumKeepWays);
+            }
+            w.ways[stage][index][way] = KeepWay{
+                .addr = addr,
+                .size = size,
+                .tick = slot.tick,
+                .hash = ubo_keep_verify ? VideoCommon::KeptBytesHash(slot.bytes.data(), size) : 0,
+                .ref = slot.ref,
+            };
+            valid = static_cast<u8>(valid | (1U << way));
+            w.slots[stage] |= 1U << index;
+            ++w.saved;
+        }
+    }
+    /// Drops the ways whose range overlaps [begin, end).
+    void DropKeepWays(DAddr begin, DAddr end) noexcept {
+        UniformKeepWays& w = uniform_keep_ways;
+        for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
+            for (u32 mask = w.slots[stage]; mask != 0; mask &= mask - 1) {
+                const u32 index = static_cast<u32>(std::countr_zero(mask));
+                u8 valid = w.valid[stage][index];
+                for (u32 ways = valid; ways != 0; ways &= ways - 1) {
+                    const u32 way = static_cast<u32>(std::countr_zero(ways));
+                    const KeepWay& entry = w.ways[stage][index][way];
+                    if (begin < entry.addr + entry.size && entry.addr < end) {
+                        valid = static_cast<u8>(valid & ~(1U << way));
+                    }
+                }
+                w.valid[stage][index] = valid;
+                if (valid == 0) {
+                    w.slots[stage] &= ~(1U << index);
+                }
+            }
+        }
+    }
 
     boost::container::small_vector<BufferCopy, 4> upload_copies;
 
