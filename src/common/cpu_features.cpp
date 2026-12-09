@@ -5,6 +5,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <array>
+#include <atomic>
+#include <cstdlib>
+#include <limits>
+#include <mutex>
 #include <cstring>
 #include <fstream>
 #include <iterator>
@@ -297,10 +301,151 @@ s64 WallClock::GetGPUTick() const {
     return MultiplyHigh(GetUptime(), gputick_rdtsc_factor);
 }
 
-s64 WallClock::GetUptime() const {
+namespace {
+// Guest time for replayed gameplay runs (EDEN_NX2_GUEST_TIME_FREEZE=1 or EDEN_NX2_GUEST_TIME_LOCK=1).
+// Lock: the guest clock may run at most one frame period past the guest time of the last present,
+// so every guest frame sees the same game time however slow the host is (shader builds, a GPU-bound
+// frame). Freeze (older): the clock stands still only while the host waits on the GPU.
+struct GuestTimeState {
+    std::mutex mutex;
+    int depth{};                  // host GPU waits in progress (guarded by mutex)
+    std::atomic<int> busy{};      // same, readable without the mutex
+    std::atomic<bool> frozen{};
+    std::atomic<s64> offset{};    // guest uptime = raw - offset (before the cap)
+    std::atomic<s64> frozen_at{};
+    std::atomic<s64> high_water{};
+    std::atomic<s64> held{};
+    std::atomic<s64> cap{std::numeric_limits<s64>::max()};
+    std::atomic<s64> capped_since{}; // raw time the clock first hit the cap (0: not capped)
+    s64 frame_ticks{};
+    s64 idle_ticks{};
+};
+GuestTimeState& State() {
+    static GuestTimeState state;
+    return state;
+}
+s64 RawUptime(bool invariant) {
     if (!invariant)
         return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
     return s64(Common::X64::FencedRDTSC());
+}
+bool EnvOn(const char* name) {
+    const char* const value = std::getenv(name);
+    return value != nullptr && value[0] == '1';
+}
+bool LockMode() {
+    static const bool lock = EnvOn("EDEN_NX2_GUEST_TIME_LOCK");
+    return lock;
+}
+bool FreezeMode() {
+    static const bool freeze = EnvOn("EDEN_NX2_GUEST_TIME_FREEZE") && !LockMode();
+    return freeze;
+}
+// Guest uptime now, before the monotonic clamp (lock mode: capped at one frame past the present).
+s64 GuestNow(GuestTimeState& s, s64 raw) {
+    const s64 value = raw - s.offset.load(std::memory_order_acquire);
+    const s64 cap = s.cap.load(std::memory_order_acquire);
+    return value < cap ? value : cap;
+}
+// Lock mode: the next frame may run one frame period past now. Caller holds the mutex.
+void AdvanceCap(GuestTimeState& s, s64 raw) {
+    const s64 now = std::max(GuestNow(s, raw), s.high_water.load(std::memory_order_acquire));
+    const s64 old_offset = s.offset.load(std::memory_order_relaxed);
+    if (raw - old_offset > now) {
+        // The clock sat at the cap: it continues from there instead of jumping ahead.
+        s.held.fetch_add((raw - now) - old_offset, std::memory_order_relaxed);
+        s.offset.store(raw - now, std::memory_order_release);
+    }
+    s.capped_since.store(0, std::memory_order_relaxed);
+    s.cap.store(now + s.frame_ticks, std::memory_order_release);
+}
+} // namespace
+
+namespace GuestTimeFreeze {
+bool Enabled() {
+    return FreezeMode() || LockMode();
+}
+
+void Begin() {
+    GuestTimeState& s = State();
+    std::scoped_lock lock{s.mutex};
+    s.busy.fetch_add(1, std::memory_order_relaxed);
+    if (s.depth++ != 0 || !FreezeMode()) {
+        return;
+    }
+    const s64 now = RawUptime(g_wall_clock.IsNative()) - s.offset.load(std::memory_order_relaxed);
+    s.frozen_at.store(std::max(now, s.high_water.load(std::memory_order_acquire)),
+                      std::memory_order_relaxed);
+    s.frozen.store(true, std::memory_order_release);
+}
+
+void End() {
+    GuestTimeState& s = State();
+    std::scoped_lock lock{s.mutex};
+    s.busy.fetch_sub(1, std::memory_order_relaxed);
+    if (--s.depth != 0 || !FreezeMode()) {
+        return;
+    }
+    const s64 raw = RawUptime(g_wall_clock.IsNative());
+    const s64 resume = std::max(s.frozen_at.load(std::memory_order_relaxed),
+                                s.high_water.load(std::memory_order_acquire));
+    const s64 old_offset = s.offset.load(std::memory_order_relaxed);
+    s.held.fetch_add((raw - resume) - old_offset, std::memory_order_relaxed);
+    s.offset.store(raw - resume, std::memory_order_relaxed);
+    s.frozen.store(false, std::memory_order_release);
+}
+
+void OnGuestPresent() {
+    if (!LockMode()) {
+        return;
+    }
+    GuestTimeState& s = State();
+    std::scoped_lock lock{s.mutex};
+    if (s.frame_ticks == 0) {
+        const char* const fps_text = std::getenv("EDEN_NX2_GUEST_TIME_LOCK_FPS");
+        const s64 fps = fps_text != nullptr ? std::max<s64>(1, std::strtoll(fps_text, nullptr, 10)) : 60;
+        const s64 second = static_cast<s64>(g_wall_clock.NsToTicks(std::chrono::seconds{1}));
+        s.frame_ticks = second / fps;
+        s.idle_ticks = second / 4;
+    }
+    AdvanceCap(s, RawUptime(g_wall_clock.IsNative()));
+}
+
+s64 HeldTicks() {
+    return State().held.load(std::memory_order_relaxed);
+}
+} // namespace GuestTimeFreeze
+
+s64 WallClock::GetUptime() const {
+    if (!FreezeMode() && !LockMode())
+        return RawUptime(invariant);
+    GuestTimeState& s = State();
+    const s64 raw = RawUptime(invariant);
+    s64 value;
+    if (s.frozen.load(std::memory_order_acquire)) {
+        value = s.frozen_at.load(std::memory_order_relaxed);
+    } else {
+        value = GuestNow(s, raw);
+        if (LockMode() && value == s.cap.load(std::memory_order_relaxed)) {
+            // At the cap with no present: a loading screen that presents nothing must still see
+            // time pass. After 250 ms at the cap while the host waits on nothing, allow one more frame.
+            s64 since = s.capped_since.load(std::memory_order_relaxed);
+            if (since == 0) {
+                s.capped_since.compare_exchange_strong(since, raw, std::memory_order_relaxed);
+            } else if (s.frame_ticks != 0 && raw - since > s.idle_ticks &&
+                       s.busy.load(std::memory_order_relaxed) == 0 && s.mutex.try_lock()) {
+                if (s.capped_since.load(std::memory_order_relaxed) == since) {
+                    AdvanceCap(s, raw);
+                }
+                s.mutex.unlock();
+            }
+        }
+    }
+    // Monotonic for every reader: a read that raced a change never goes back in time.
+    s64 seen = s.high_water.load(std::memory_order_relaxed);
+    while (value > seen && !s.high_water.compare_exchange_weak(seen, value, std::memory_order_acq_rel)) {
+    }
+    return std::max(value, seen);
 }
 
 bool WallClock::IsNative() const {

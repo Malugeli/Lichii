@@ -60,6 +60,7 @@ private:
     u64 hash;
     int fast_linked{-1};
     u64 id{};
+    bool freezes{}; ///< holds the guest clock (EDEN_NX2_GUEST_TIME_FREEZE)
 };
 
 /// Called by the renderer at every presented frame (RendererVulkan::Composite).
