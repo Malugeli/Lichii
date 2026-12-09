@@ -1674,9 +1674,10 @@ bool GraphicsPipeline::ConfigureRender(const BackHalf& half,
         if (!CheckColorFeedbackLoop(view_span, stages_present, fragment_entry, views_retired)) {
             return false;
         }
-        if (scheduler.HasFragmentBarrier() &&
-            (scheduler.RenderPassHasStores() || views_retired ||
-             texture_cache.SamplesRenderTarget(view_span))) {
+        if ((scheduler.HasFragmentBarrier() &&
+             (scheduler.RenderPassHasStores() || views_retired ||
+              texture_cache.SamplesRenderTarget(view_span))) ||
+            BreaksDeferredWaitForIdle()) {
             scheduler.RequestOutsideRenderPassOperationContext();
         }
     }
@@ -2510,9 +2511,10 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
                                     fragment_arrays)) {
             return false;
         }
-        if (scheduler.HasFragmentBarrier() &&
-            (scheduler.RenderPassHasStores() || views_retired ||
-             texture_cache.SamplesRenderTarget(sampled_span))) {
+        if ((scheduler.HasFragmentBarrier() &&
+             (scheduler.RenderPassHasStores() || views_retired ||
+              texture_cache.SamplesRenderTarget(sampled_span))) ||
+            BreaksDeferredWaitForIdle()) {
             scheduler.RequestOutsideRenderPassOperationContext();
         }
     }
@@ -2754,9 +2756,10 @@ bool GraphicsPipeline::ConfigureDelta(bool is_indexed, std::optional<PreparedBin
         if (!CheckColorFeedbackLoop(view_span, configured_stages, fragment_entry, views_retired)) {
             return false;
         }
-        if (scheduler.HasFragmentBarrier() &&
-            (scheduler.RenderPassHasStores() || views_retired ||
-             texture_cache.SamplesRenderTarget(view_span))) {
+        if ((scheduler.HasFragmentBarrier() &&
+             (scheduler.RenderPassHasStores() || views_retired ||
+              texture_cache.SamplesRenderTarget(view_span))) ||
+            BreaksDeferredWaitForIdle()) {
             scheduler.RequestOutsideRenderPassOperationContext();
         }
     }
@@ -3196,6 +3199,13 @@ void GraphicsPipeline::RecordMeshEmulationDraw() {
             }
         }
     });
+}
+
+bool GraphicsPipeline::BreaksDeferredWaitForIdle() const {
+    // A wait for idle left to the pass end (EDEN_NX2_WFI_DEFER) orders the pass's draws before
+    // this one only if the pass ends here: a draw that writes buffers or images or captures
+    // transform feedback could otherwise write what an earlier draw still reads.
+    return scheduler.HasDeferredWaitForIdle() && (writes_storage || key.state.xfb_enabled != 0);
 }
 
 void GraphicsPipeline::RecordBinding(const PreparedBinding& binding,

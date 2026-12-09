@@ -5511,6 +5511,34 @@ void RasterizerVulkan::WaitForIdle() {
         fence_manager.SignalOrdering();
         return;
     }
+    // EDEN_NX2_WFI_DEFER=1: the wait ends the pass only once something needs it to. The draws
+    // of a pass with no stores and no transform feedback wrote nothing but its attachments, which
+    // the wait's barrier does not cover (its stages leave out pixel operations): a later draw of
+    // the pass orders against them by rasterization order, or ends the pass when it samples them,
+    // writes buffers or images, or captures transform feedback. The pass end records the barrier,
+    // in front of everything recorded outside the pass after the wait, as before.
+    static const bool wfi_defer = [] {
+        const char* const value = std::getenv("EDEN_NX2_WFI_DEFER");
+        return value != nullptr && value[0] == '1';
+    }();
+    if (wfi_defer && !synced_queries && scheduler.IsRenderPassActive() &&
+        !scheduler.RenderPassHasStores() && !scheduler.RenderPassUsedTransformFeedback()) {
+        scheduler.DeferWaitForIdle(flags);
+        fence_manager.SignalOrdering();
+        return;
+    }
+    // EDEN_NX2_WFI_REPEAT=1: nothing reached the command stream since the last wait's barrier,
+    // so this one would order nothing new.
+    static const bool wfi_repeat = [] {
+        const char* const value = std::getenv("EDEN_NX2_WFI_REPEAT");
+        return value != nullptr && value[0] == '1';
+    }();
+    if (wfi_repeat && !synced_queries && scheduler.FullBarrierCurrent()) {
+        Scheduler::CountWaitForIdle("Waits for idle with nothing new to order",
+                                    std::source_location::current());
+        fence_manager.SignalOrdering();
+        return;
+    }
     const VkPipelineStageFlags dst_stage =
         synced_queries ? (VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT)
                        : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
@@ -5525,6 +5553,7 @@ void RasterizerVulkan::WaitForIdle() {
         };
         cmdbuf.PipelineBarrier(flags, dst_stage, 0, WFI_BARRIER);
     });
+    scheduler.NoteFullBarrier();
     fence_manager.SignalOrdering();
 }
 

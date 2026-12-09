@@ -232,6 +232,20 @@ void Scheduler::CountBatchedUpload(std::source_location location) {
     CountProfileSite("Batched uploads", location.file_name(), location.line());
 }
 
+void Scheduler::CountWaitForIdle(std::string_view kind, std::source_location location) {
+    CountProfileSite(kind, location.file_name(), location.line());
+}
+
+void Scheduler::DeferWaitForIdle(VkPipelineStageFlags src_stages, std::source_location location) {
+    JoinRecorders();
+    CountProfileSite("Waits for idle left to the pass end", location.file_name(), location.line());
+    deferred_wfi_stages |= src_stages;
+    // A draw after the wait that samples what the pass rendered ends the pass first.
+    fragment_barrier.Defer(state.renderpass != VK_NULL_HANDLE);
+    // A command hoisted before the pass from here on could pass the wait.
+    hoist_slot.reset();
+}
+
 void Scheduler::CountSkippedFlush() {
     if (VideoCommon::Nx2Profile::Enabled()) {
         g_profile_skipped_flushes.fetch_add(1, std::memory_order_relaxed);
@@ -1446,6 +1460,7 @@ void Scheduler::EndRenderPass()
         fragment_barrier.Reset();
         render_pass_has_stores = false;
         ++render_pass_serial;
+        const VkPipelineStageFlags wfi_stages = std::exchange(deferred_wfi_stages, 0);
 
         query_cache->CounterClose(VideoCommon::QueryType::StreamingByteCount);
 
@@ -1462,7 +1477,8 @@ void Scheduler::EndRenderPass()
                        images = renderpass_images,
                        ranges = renderpass_image_ranges,
                        has_transform_feedback =
-                           render_pass_used_xfb && device.IsExtTransformFeedbackSupported()](
+                           render_pass_used_xfb && device.IsExtTransformFeedbackSupported(),
+                       wfi_stages](
                           vk::CommandBuffer cmdbuf) {
             std::array<VkImageMemoryBarrier, 9> barriers;
             for (size_t i = 0; i < num_images; ++i) {
@@ -1514,6 +1530,18 @@ void Scheduler::EndRenderPass()
                 cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFORM_FEEDBACK_BIT_EXT,
                                        VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                                        0, XFB_OUTPUT_BARRIER);
+            }
+            if (wfi_stages != 0) {
+                // The barrier of a wait for idle left to this pass end (EDEN_NX2_WFI_DEFER),
+                // the one RasterizerVulkan::WaitForIdle records.
+                static constexpr VkMemoryBarrier WFI_BARRIER{
+                    .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                    .pNext = nullptr,
+                    .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+                    .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                };
+                cmdbuf.PipelineBarrier(wfi_stages, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0,
+                                       WFI_BARRIER);
             }
         });
 

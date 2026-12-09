@@ -842,7 +842,14 @@ bool BufferCacheRuntime::CanReorderUpload(Buffer& buffer,
     // Reordering to the upload command buffer only avoids ending an active render pass.
     // Outside a render pass, keeping uploads in the in-order batch avoids splitting batches,
     // opening the upload command buffer, and polling timeline semaphores.
-    if (!BufferArena::Collecting() && !scheduler.HasActiveRenderPassNoJoin()) {
+    // EDEN_NX2_UPLOAD_REORDER_OUTSIDE=1 reorders there too: an in-order batch starts with a
+    // barrier that waits for all earlier graphics, compute and transfer work (UploadBatch),
+    // which Ocarina recorded ~110 times a frame; the upload command buffer has one barrier.
+    static const bool reorder_outside = [] {
+        const char* const value = std::getenv("EDEN_NX2_UPLOAD_REORDER_OUTSIDE");
+        return value != nullptr && value[0] == '1';
+    }();
+    if (!reorder_outside && !BufferArena::Collecting() && !scheduler.HasActiveRenderPassNoJoin()) {
         for (const VideoCommon::BufferCopy& copy : copies) {
             buffer.MarkUsage(copy.dst_offset, copy.size);
         }
