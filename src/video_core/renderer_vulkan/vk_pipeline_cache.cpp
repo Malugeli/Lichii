@@ -6807,7 +6807,14 @@ bool PipelineCache::SkipUnbuiltDispatch(ComputePipeline& pipeline, bool outputs_
     if (!use_asynchronous_shaders) {
         return false;
     }
-    const NativePendingMode mode = NativeMode();
+    // A skipped dispatch leaves its outputs as an earlier dispatch wrote them, and the frame reads
+    // them: an older particle, skinning or culling result is a different picture, not a delay. So
+    // a dispatch waits for its pipeline unless skipping was asked for by name (the Skip setting or
+    // EDEN_NX2_ASYNC_DISCARD); the default Bounded wait applies to draws only.
+    NativePendingMode mode = NativeMode();
+    if (mode == NativePendingMode::Bounded) {
+        mode = NativePendingMode::Wait;
+    }
     switch (DecideNativePending(mode, outputs_hold_gpu_data, native_wait_budget_us)) {
     case NativeDrawAction::Wait:
         if (mode != NativePendingMode::Wait && pipeline.FirstWaitForBuild()) {

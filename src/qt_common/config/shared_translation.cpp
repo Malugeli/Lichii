@@ -431,11 +431,13 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
               "Wait stalls the GPU until the pipeline is ready (no missing effects, but long "
               "stalls on new content). Skip drops that work, which can leave an effect missing "
               "for a few frames. Bounded (default) waits up to the time below per frame, then "
-              "skips. The EDEN_NX2_ASYNC_DISCARD=1 environment variable still forces Skip."));
+              "skips draws; compute passes always wait in Bounded, since a skipped pass leaves "
+              "older results that the frame then shows. The EDEN_NX2_ASYNC_DISCARD=1 environment "
+              "variable still forces Skip."));
     INSERT(Settings, native_pipeline_wait_ms, tr("Pipeline wait per frame (ms):"),
-           tr("Used by the Bounded mode: the most time per frame that Switch 2 draws and compute "
-              "passes may wait in total for pipelines that are still building. Once spent, the "
-              "remaining unbuilt work of that frame that can be skipped is skipped."));
+           tr("Used by the Bounded mode: the most time per frame that Switch 2 draws may wait in "
+              "total for pipelines that are still building. Once spent, the remaining unbuilt "
+              "draws of that frame that can be skipped are skipped."));
     INSERT(Settings, skip_unbuilt_mesh_draws, tr("Skip Switch 2 mesh draws with unbuilt shaders"),
            tr("Only applies when \"Don't wait for shaders that are still compiling\" is on. Skips "
               "Switch 2 mesh draws while their pipelines build, even in Wait mode. This can "
