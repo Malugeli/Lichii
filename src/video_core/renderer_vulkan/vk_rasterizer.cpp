@@ -30,7 +30,6 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
-#include "common/display_hdr.h"
 #include "common/dkb_frame_trace.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/exception.h"
@@ -422,6 +421,10 @@ bool Oot4kDiag() {
     return enabled;
 }
 
+/// 2.0.0's HDR final pass fragment program: it writes PQ(|M * scene| / 10000 nits), M in its
+/// constant buffer 3 (OcarinaFinalPassMatrix).
+constexpr u64 OcarinaHdrFinalFragment = 0x5b1e35e21d880a91ULL;
+
 /// The game's final pass, which draws the image Ocarina presents (1.1.1, and 2.0.0 with the
 /// same vertex program). EDEN_NX2_OOT_4K_FINAL=<vertex hex>:<fragment hex> adds one more pair,
 /// for a version whose final pass compiles to other programs (EDEN_NX2_OOT_4K_DIAG logs the last
@@ -429,7 +432,7 @@ bool Oot4kDiag() {
 bool IsOcarinaFinalPass(const std::array<u64, 6>& hashes) {
     constexpr u64 final_vertex = 0x16aff33d999f993fULL;
     constexpr u64 final_fragment = 0x52402d8e8ab55263ULL;
-    constexpr u64 final_fragment_2_0_0 = 0x5b1e35e21d880a91ULL;
+    constexpr u64 final_fragment_2_0_0 = OcarinaHdrFinalFragment;
     static const std::pair<u64, u64> extra = [] {
         const char* const value = std::getenv("EDEN_NX2_OOT_4K_FINAL");
         if (value == nullptr) {
@@ -1903,6 +1906,32 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
     }
 }
 
+std::optional<std::array<f32, 12>> RasterizerVulkan::OcarinaFinalPassMatrix() {
+    // Fragment constant buffer 3 from byte 288: three rows, each padded to 4 floats (the
+    // program reads c[3][72..74], [76..78] and [80..82]). 2.0.0 sets BT.709 to BT.2020 times
+    // the paper white it was told.
+    constexpr u32 offset = 288;
+    std::array<f32, 12> rows{};
+    const auto& cb = maxwell3d->state.shader_stages[4].const_buffers[3];
+    if (!cb.enabled || cb.size < offset + sizeof(rows) ||
+        !gpu_memory->IsFullyMappedRange(cb.address + offset, sizeof(rows))) {
+        return std::nullopt;
+    }
+    // Unsafe: the guest writes these constants, the GPU never does; no flush needed.
+    gpu_memory->ReadBlockUnsafe(cb.address + offset, rows.data(), sizeof(rows));
+    for (size_t row = 0; row < 3; ++row) {
+        for (size_t column = 0; column < 3; ++column) {
+            const f32 value = rows[row * 4 + column];
+            // Finite and not negative; the diagonal carries the paper white.
+            if (!std::isfinite(value) || value < 0.0f || (row == column && value < 1.0f)) {
+                return std::nullopt;
+            }
+        }
+        rows[row * 4 + 3] = 0.0f;
+    }
+    return rows;
+}
+
 void RasterizerVulkan::NoteOcarinaDraw(const GraphicsPipeline& pipeline, bool posted) {
     using VideoCore::Surface::PixelFormat;
     const auto& hashes = pipeline.ShaderHashes();
@@ -1946,14 +1975,26 @@ void RasterizerVulkan::NoteOcarinaDraw(const GraphicsPipeline& pipeline, bool po
             if (target.size.width == 2560 && target.size.height == 1440 && format_ok) {
                 oot_4k_guest_present = target.ImageHandle();
                 oot_4k_guest_present_addr = target.gpu_addr;
-                // Ends the render pass after the final pass: the HUD draws start another.
+                oot_4k_final_matrix.reset();
+                if (hashes[5] == OcarinaHdrFinalFragment) {
+                    oot_4k_final_matrix = OcarinaFinalPassMatrix();
+                }
+                // The scene image the upscale wrote, which this pass read (with what the game
+                // drew into it since: HUD, effects).
+                VkImageView scene_view = VK_NULL_HANDLE;
+                if (auto* const scene = texture_cache.TryGetImageView(oot_4k_scene_view);
+                    scene && oot_4k_scene_image != VK_NULL_HANDLE &&
+                    scene->ImageHandle() == oot_4k_scene_image) {
+                    scene_view = scene->Handle(Shader::TextureType::Color2D);
+                }
+                // Ends the render pass after the final pass.
                 oot_4k_final_saved = false;
                 // A draw posted to GPURender is recorded after this: no copy, the 1440p frame
                 // is presented.
-                if (oot_live_dlss && !frame_dump.Capturing() && !posted) {
+                if (oot_live_dlss && !frame_dump.Capturing() && !posted && scene_view) {
                     if (const VkImageView view = target.Handle(Shader::TextureType::Color2D)) {
                         oot_live_dlss->SaveFinalPass(
-                            view, VideoCore::Surface::IsPixelFormatSRGB(target.format));
+                            view, VideoCore::Surface::IsPixelFormatSRGB(target.format), scene_view);
                         oot_4k_final_saved = true;
                     }
                 }
@@ -6386,7 +6427,9 @@ bool RasterizerVulkan::TryOcarinaUpscale(const ComputePipeline& pipeline, u64 na
             return fail("temporal upscaler declined the frame");
         }
         if (upscale_4k) {
-            oot_live_dlss->SaveSceneReference(scene_reference, oot_4k_pq);
+            oot_live_dlss->SaveSceneReference(scene_reference);
+            oot_4k_scene_view = written[0];
+            oot_4k_scene_image = target.ImageHandle();
             oot_4k_scene_frame = render_trace_frame;
             oot_4k_guest_present = VK_NULL_HANDLE;
             oot_4k_guest_present_addr = 0;
@@ -6923,12 +6966,11 @@ std::optional<FramebufferTextureInfo> RasterizerVulkan::AccelerateDisplay(
         info.image == oot_4k_guest_present ||
         (Oot4kLoosened().addr && oot_4k_guest_present_addr != 0 &&
          image_view->gpu_addr == oot_4k_guest_present_addr);
-    // The composite takes the HUD as the difference to a copy of the scene encoded as the
-    // presented image is: sRGB in 8 or 10 bits UNORM, or HDR10 (PQ) in 10 bits (2.0.0's HDR
-    // final pass).
+    // The composite encodes the 4K scene as the presented image is: sRGB in 8 or 10 bits UNORM,
+    // or HDR10 (PQ) in 10 bits with 2.0.0's HDR final pass and the matrix it was drawn with.
     const bool pq_encoded =
         image_view->format == VideoCore::Surface::PixelFormat::A2B10G10R10_UNORM &&
-        config.color_space == Tegra::ColorSpace::RGB2020_PQ;
+        config.color_space == Tegra::ColorSpace::RGB2020_PQ && oot_4k_final_matrix.has_value();
     const bool known_encoding =
         pq_encoded ||
         ((image_view->format == VideoCore::Surface::PixelFormat::A8B8G8R8_UNORM ||
@@ -6945,24 +6987,17 @@ std::optional<FramebufferTextureInfo> RasterizerVulkan::AccelerateDisplay(
             logged = true;
             LOG_WARNING(Render_Vulkan,
                         "Ocarina temporal 4K not presented: the game presents format {} in colour "
-                        "space {}, and the 4K composite handles sRGB and HDR10 output only",
-                        static_cast<u32>(image_view->format), static_cast<u32>(config.color_space));
+                        "space {}, and the 4K composite handles sRGB, and HDR10 from 2.0.0's final "
+                        "pass with a readable matrix (read={})",
+                        static_cast<u32>(image_view->format), static_cast<u32>(config.color_space),
+                        oot_4k_final_matrix.has_value());
         }
     }
     if (oot_4k_candidate && known_encoding && !oot_live_dlss->EvaluationFailed() &&
         !frame_dump.Capturing()) {
-        // The next frame's scene reference follows this frame's encoding.
-        oot_4k_pq = pq_encoded;
         Ocarina4kEncoding encoding{.pq = pq_encoded};
         if (pq_encoded) {
-            // The paper white nx2:vi2 tells the game (QueryDisplayHdrPaperWhite).
-            const auto& monitor = Common::DisplayHdrMonitor::Instance();
-            encoding.paper_white = static_cast<f32>(
-                Common::ResolveGuestHdrOutput(monitor.Current(), Settings::values.hdr_mode.GetValue(),
-                                              Settings::values.hdr_peak_luminance.GetValue(),
-                                              Settings::values.hdr_reference_white.GetValue(),
-                                              monitor.PresentingHdr())
-                    .reference_white);
+            encoding.to_nits = *oot_4k_final_matrix;
         }
         try {
             if (!oot_live_dlss->Composite4k(info.image_view, render_trace_frame, encoding)) {

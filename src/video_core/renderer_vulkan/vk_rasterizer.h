@@ -313,6 +313,8 @@ private:
     /// What a draw leaves for Ocarina of Time's upscalers once recorded (`posted`: GPURender
     /// records it later).
     void NoteOcarinaDraw(const GraphicsPipeline& pipeline, bool posted = false);
+    /// The bound HDR final pass's matrix (linear BT.709 to BT.2020 nits), rows padded to 4.
+    std::optional<std::array<f32, 12>> OcarinaFinalPassMatrix();
     void MarkOcarinaEffectsIfAlive();
 
     void FlushWork(bool ends_pass = false);
@@ -492,7 +494,11 @@ private:
     u32 oot_jitter_phases{8}; ///< Halton sequence length for the last FSR frame's scale
     std::optional<u64> oot_4k_scene_frame;
     VkImage oot_4k_guest_present{};
-    bool oot_4k_pq{}; ///< the last 4K present was HDR10: save the scene reference unencoded too
+    /// The scene image the last 4K upscale wrote, which the final pass reads.
+    VideoCommon::ImageViewId oot_4k_scene_view{};
+    VkImage oot_4k_scene_image{};
+    /// The matrix of the last final pass when it was 2.0.0's HDR pass (OcarinaFinalPassMatrix).
+    std::optional<std::array<f32, 12>> oot_4k_final_matrix;
     bool oot_4k_final_saved{}; ///< the final pass result of oot_4k_guest_present was copied
     GPUVAddr oot_4k_guest_present_addr{};
     /// EDEN_NX2_OOT_4K_DIAG=1: the last draw into a 2560x1440 target, and the last of the final

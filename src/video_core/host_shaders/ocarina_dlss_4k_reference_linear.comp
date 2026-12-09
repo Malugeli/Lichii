@@ -5,8 +5,8 @@ layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform sampler2D guest_scene;
 layout(binding = 1, rgba16f) uniform writeonly image2D reference_linear;
 
-// The 1440p scene as the game's final pass reads it, for the HDR10 composite (not clamped:
-// the final pass may present values above 1).
+// The 1440p scene image (linear, not clamped: HDR values go above 1), for the 4K composite:
+// once as the upscale wrote it, once as the game's final pass read it.
 void main() {
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(pixel, imageSize(reference_linear)))) {
