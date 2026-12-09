@@ -106,10 +106,26 @@ void ReportSubmitCounts() {
 }
 
 void Scheduler::CommandChunk::ExecuteAll(vk::CommandBuffer cmdbuf) {
+    // EDEN_NX2_STUTTER_TRACE: a single command that holds the worker this long is named, with
+    // its submits and GPU waits in it (their zones say how much of it they were).
+    constexpr double SlowCommandMs = 20.0;
+    const bool timed = VideoCommon::StutterTrace::Enabled();
     auto command = first;
     while (command != nullptr) {
         auto next = command->GetNext();
-        command->Execute(cmdbuf);
+        if (timed) [[unlikely]] {
+            const auto start = std::chrono::steady_clock::now();
+            command->Execute(cmdbuf);
+            const double ms = std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - start)
+                                  .count();
+            if (ms >= SlowCommandMs) {
+                LOG_INFO(Render_Vulkan, "Nx2WorkerCommand ms={:.1f} command={}", ms,
+                         command->Name());
+            }
+        } else {
+            command->Execute(cmdbuf);
+        }
         command->~Command();
         command = next;
     }
@@ -802,6 +818,8 @@ void Scheduler::WorkerThread(std::stop_token stop_token) {
             // Perform the work, tracking whether the chunk was a submission
             // before executing.
             const bool has_submit = work->HasSubmit();
+            const VideoCommon::Nx2Profile::Scope execute_scope{
+                VideoCommon::Nx2Profile::Zone::WorkerExecute};
             work->ExecuteAll(current_cmdbuf);
 
             // If the chunk was a submission, reallocate the command buffer.
