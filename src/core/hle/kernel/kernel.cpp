@@ -14,6 +14,7 @@
 #include <utility>
 
 #include "common/assert.h"
+#include "common/cpu_features.h"
 #include "common/logging.h"
 #include "common/scope_exit.h"
 #ifdef HAS_NCE
@@ -22,6 +23,7 @@
 #include "common/thread.h"
 #include "common/thread_worker.h"
 #include "core/arm/arm_interface.h"
+#include "core/arm/debug.h"
 #include "core/arm/exclusive_monitor.h"
 #include "core/core.h"
 #include "core/device_memory.h"
@@ -46,6 +48,7 @@
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/kernel/k_worker_task_manager.h"
 #include "core/hle/kernel/kernel.h"
+#include "core/hle/kernel/nx2_thread_stats.h"
 #include "core/hle/kernel/physical_core.h"
 #include "core/hle/kernel/svc_results.h"
 #include "core/hle/result.h"
@@ -159,6 +162,7 @@ struct KernelCore::Impl {
     }
 
     void Shutdown(KernelCore& kernel) {
+        Common::GuestTimeFreeze::SetCoreReporter(nullptr, nullptr);
         is_shutting_down.store(true, std::memory_order_relaxed);
         SCOPE_EXIT {
             is_shutting_down.store(false, std::memory_order_relaxed);
@@ -300,6 +304,39 @@ struct KernelCore::Impl {
             KThread::Register(system.Kernel(), idle_thread);
 
             schedulers[i]->Initialize(system.Kernel(), main_thread, idle_thread, core);
+        }
+        if (Common::GuestTimeFreeze::Virtual()) {
+            Common::GuestTimeFreeze::SetCoreReporter(&ReportVirtualCores, this);
+        }
+    }
+
+    /// EDEN_NX2_GUEST_TIME_LOCK=2, from the timing thread when guest time is stuck: what each
+    /// guest core runs. Diagnostics only: the threads are read without the scheduler lock.
+    static void ReportVirtualCores(void* context, bool dump_stacks) {
+        auto* const impl = static_cast<Impl*>(context);
+        for (u32 i = 0; i < Core::Hardware::NUM_CPU_CORES; ++i) {
+            if (!impl->cores[i] || !impl->schedulers[i]) {
+                continue;
+            }
+            const KThread* const thread = impl->schedulers[i]->GetSchedulerCurrentThread();
+            std::string about = "no thread";
+            if (thread != nullptr) {
+                const KProcess* const owner = thread->GetOwnerProcess();
+                const bool application = owner != nullptr && owner->IsApplication();
+                about = fmt::format(
+                    "t{} '{}' prio {} {}{}", thread->GetThreadId(),
+                    application ? Core::GetThreadName(thread).value_or("") : std::string{},
+                    thread->GetPriority(), Core::GetThreadState(thread),
+                    thread == impl->schedulers[i]->GetIdleThread() ? " (idle thread)"
+                    : application                                   ? " (application)"
+                                                                    : "");
+            }
+            LOG_WARNING(Kernel, "GUEST TIME stuck: core {} {}; {}", i,
+                        impl->cores[i]->DescribeForVirtualClock(), about);
+        }
+        if (dump_stacks) {
+            // Logged by the next application SVC on any core.
+            Nx2ThreadStats::RequestStackDump();
         }
     }
 

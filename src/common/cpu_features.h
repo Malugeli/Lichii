@@ -219,9 +219,16 @@ void OnGuestPresent();
 /// EDEN_NX2_GUEST_TIME_LOCK=2 (gameplay harness, multicore): a virtual guest clock, so a replayed
 /// route sees the same guest time at every guest frame whatever the host's speed. Guest time
 /// never follows the host clock:
-///  - while any guest core runs, it stands still, except that each guest read of the clock on a
-///    guest core moves it on by EDEN_NX2_GUEST_TIME_LOCK_READ_NS (default 50), never past the
-///    next timing event (a game spinning on the clock still gets there);
+///  - each guest core has its own time, which the JIT moves on by the instructions it retires
+///    (EDEN_NX2_GUEST_TIME_LOCK_TICK_PS picoseconds each, default 400); guest time is the
+///    earliest busy core's, never past the next timing event. A core stops at the next event,
+///    and EDEN_NX2_GUEST_TIME_LOCK_WINDOW_US (default 100) ahead of the slowest other core in
+///    guest code, until the others catch up; it notices interrupts at slices of EDEN_NX2_GUEST_TIME_LOCK_SLICE_US (default
+///    10) of its time. Clock reads on a core return its own time. TICK_PS=0 turns the counting
+///    off: guest time then stands still while any core runs, except for the moves below;
+///  - each guest read of the clock on a guest core moves it on by
+///    EDEN_NX2_GUEST_TIME_LOCK_READ_NS (default 50), never past the next timing event (a game
+///    spinning on the clock still gets there);
 ///  - when every guest core is idle, no hitch scope is open and the GPU has no queued work, the
 ///    timing thread moves it to the next timing event (vsync, timer, thread wake-up), no sooner
 ///    than the host's own clock gets there, so the game still runs in real time on a fast host.
@@ -230,12 +237,44 @@ void OnGuestPresent();
 /// EDEN_NX2_GUEST_TIME_LOCK_STUCK_MS (default 1000) of host time with no hitch scope open, it moves
 /// on to the next event anyway and logs it ("forced"): that is the one host-dependent step left.
 [[nodiscard]] bool Virtual();
-/// Marks the calling thread as a guest core's host thread (CpuManager), whose clock reads move
-/// virtual time on.
-void MarkGuestCoreThread();
-/// A guest core went idle / was woken (PhysicalCore).
-void IdleEnter();
-void IdleExit();
+/// Marks the calling thread as guest core `core`'s host thread (CpuManager), whose clock reads
+/// move virtual time on.
+void MarkGuestCoreThread(size_t core);
+/// Virtual mode with the JIT counting instructions (TICK_PS != 0).
+[[nodiscard]] bool Ticking();
+/// The JIT's cycle counter on a guest core thread: `ticks` instructions retired; how many it may
+/// run before it returns (0: none, at its next event or window).
+void GuestTicks(u64 ticks);
+[[nodiscard]] u64 GuestTicksRemaining();
+/// Before a core enters guest code (ticking): waits until it may run again, or `interrupted`.
+void WaitForBudget(const std::atomic<bool>& interrupted);
+/// The calling guest core enters / leaves the JIT (ticking): only cores in guest code bound how
+/// far the others may run ahead.
+void GuestCode(bool inside);
+/// Wakes cores in WaitForBudget to look at `interrupted` again.
+void NotifyBudgetWaiters();
+/// The calling guest core runs a thread that last ran at `thread_ns` of guest time: the core's
+/// time catches up, so a thread never sees time go back when it moves between cores.
+void EnterThread(s64 thread_ns);
+/// The calling guest core's own time (ticking), otherwise guest time.
+[[nodiscard]] s64 CoreNow();
+/// Guest work that stands for time passing without a clock read. Each moves virtual time on by
+/// its quantum, as a read does (never past the next event), so a core that polls a flag through
+/// SVCs, yields or spin hints still gets to the event that sets it:
+///  - GuestSvc: any SVC (EDEN_NX2_GUEST_TIME_LOCK_SVC_NS, default 100);
+///  - Spin::Yield: svcSleepThread with 0 or a negative yield type (..._YIELD_NS, default 1000);
+///  - Spin::Hint: a WFE, WFI or YIELD instruction (..._HINT_NS, default 1000).
+/// Only on guest core threads, in virtual mode.
+enum class Spin : u8 { Yield, Hint };
+void GuestSvc(u32 svc);
+void GuestSpin(Spin kind);
+/// Logs what each guest core is doing when guest time is stuck (the kernel); `dump_stacks` asks
+/// for the guest threads' stacks too. nullptr to clear.
+using CoreReporter = void (*)(void* context, bool dump_stacks);
+void SetCoreReporter(CoreReporter reporter, void* context);
+/// Guest core `core` went idle / was woken (PhysicalCore), by a waker at `wake_ns` (CoreNow).
+void IdleEnter(size_t core);
+void IdleExit(size_t core, s64 wake_ns);
 /// The timing thread's event, woken when the last guest core goes idle (nullptr to clear).
 void SetVirtualTimer(Event* event);
 /// Clock reads on guest cores stop at `ns`, the next timing event (the timing thread, under its

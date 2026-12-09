@@ -37,6 +37,9 @@ inline void ReadSwitch() {
 /// them with DumpStacks, where the process's thread list can be locked.
 bool TakeStackDump();
 void DumpStacks(KernelCore& kernel, KProcess* process);
+/// Asks for one stack dump (EDEN_NX2_GUEST_TIME_LOCK=2 when guest time is stuck), within the
+/// dump limit, whether or not the stats are on.
+void RequestStackDump();
 
 enum class Wait : u8 { Ipc, SyncObjects, Arbiter, CondVar, Lock, Sleep, Other, Count };
 inline constexpr size_t Waits = static_cast<size_t>(Wait::Count);

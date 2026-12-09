@@ -227,7 +227,7 @@ void CpuManager::RunThread(std::stop_token token, std::size_t core) {
     if (!gpu_barrier->Sync(token)) {
         return;
     }
-    Common::GuestTimeFreeze::MarkGuestCoreThread();
+    Common::GuestTimeFreeze::MarkGuestCoreThread(core);
 
     if (!is_async_gpu && !is_multicore) {
         system.GPU().ObtainContext();

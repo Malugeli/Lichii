@@ -25,7 +25,8 @@
 namespace Kernel {
 
 PhysicalCore::PhysicalCore(KernelCore& kernel, std::size_t core_index)
-    : m_core_index{core_index}, m_idle_stats{std::getenv("EDEN_NX2_IDLE_STATS") != nullptr}
+    : m_core_index{core_index}, m_idle_stats{std::getenv("EDEN_NX2_IDLE_STATS") != nullptr},
+      m_virtual_ticking{kernel.IsMulticore() && Common::GuestTimeFreeze::Ticking()}
 {
     m_is_single_core = !kernel.IsMulticore();
 }
@@ -79,6 +80,12 @@ void PhysicalCore::RunThread(KernelCore& kernel, Kernel::KThread* thread) {
     };
 
     while (true) {
+        // EDEN_NX2_GUEST_TIME_LOCK=2 with instruction counting: a core at the next event, or too
+        // far ahead of the other cores, waits for them (or an interrupt) before it runs on.
+        if (m_virtual_ticking) {
+            Common::GuestTimeFreeze::WaitForBudget(m_is_interrupted);
+        }
+
         // If the thread is scheduled for termination, exit.
         if (thread->HasDpc() && thread->IsTerminationRequested()) {
             thread->Exit(kernel);
@@ -99,6 +106,10 @@ void PhysicalCore::RunThread(KernelCore& kernel, Kernel::KThread* thread) {
             if (!EnterContext()) {
                 return;
             }
+            if (m_virtual_ticking) {
+                Common::GuestTimeFreeze::EnterThread(thread->GetVirtualTime());
+                Common::GuestTimeFreeze::GuestCode(true);
+            }
 
             if (thread->GetStepState() == StepState::StepPending) {
                 hr = interface->StepThread(thread);
@@ -110,6 +121,10 @@ void PhysicalCore::RunThread(KernelCore& kernel, Kernel::KThread* thread) {
                 hr = interface->RunThread(thread);
             }
 
+            if (m_virtual_ticking) {
+                Common::GuestTimeFreeze::GuestCode(false);
+                thread->SetVirtualTime(Common::GuestTimeFreeze::CoreNow());
+            }
             ExitContext();
         }
 
@@ -167,7 +182,10 @@ void PhysicalCore::RunThread(KernelCore& kernel, Kernel::KThread* thread) {
                 Nx2ThreadStats::DumpStacks(kernel, process);
             }
             // Perform call.
-            Svc::Call(system, interface->GetSvcNumber());
+            const u32 svc = interface->GetSvcNumber();
+            Common::GuestTimeFreeze::GuestSvc(svc);
+            m_svc.store(svc, std::memory_order_relaxed);
+            Svc::Call(system, svc);
             if (!m_is_single_core && !m_is_interrupted.load(std::memory_order_relaxed) &&
                 &kernel.CurrentPhysicalCore() == this) {
                 continue;
@@ -281,7 +299,7 @@ void PhysicalCore::Idle(KernelCore& kernel) {
         std::scoped_lock lk{m_guard};
         if (!m_is_interrupted) {
             m_virtual_idle = true;
-            Common::GuestTimeFreeze::IdleEnter();
+            Common::GuestTimeFreeze::IdleEnter(m_core_index);
         }
     }
     const auto start = std::chrono::steady_clock::now();
@@ -304,7 +322,7 @@ void PhysicalCore::Idle(KernelCore& kernel) {
     if (virtual_time) {
         std::scoped_lock lk{m_guard};
         if (std::exchange(m_virtual_idle, false)) {
-            Common::GuestTimeFreeze::IdleExit();
+            Common::GuestTimeFreeze::IdleExit(m_core_index, Common::GuestTimeFreeze::CoreNow());
         }
     }
     const auto end = std::chrono::steady_clock::now();
@@ -359,6 +377,15 @@ void PhysicalCore::Idle(KernelCore& kernel) {
     wakes.clear();
 }
 
+std::string PhysicalCore::DescribeForVirtualClock() {
+    std::scoped_lock lk{m_guard};
+    const char* const what = m_virtual_idle               ? "idle"
+                             : m_arm_interface != nullptr ? "in guest code"
+                                                          : "in the kernel or an SVC";
+    return fmt::format("{} (last svc {:#x}, interrupted {})", what,
+                       m_svc.load(std::memory_order_relaxed), m_is_interrupted.load());
+}
+
 bool PhysicalCore::IsInterrupted() const {
     return m_is_interrupted;
 }
@@ -384,7 +411,8 @@ void PhysicalCore::Interrupt() {
         // The woken core runs from now on, before its thread gets to it.
         if (m_virtual_idle) {
             m_virtual_idle = false;
-            Common::GuestTimeFreeze::IdleExit();
+            // At the waker's time: the timing thread's (an event) or another core's.
+            Common::GuestTimeFreeze::IdleExit(m_core_index, Common::GuestTimeFreeze::CoreNow());
         }
 
         // If a thread is running, interrupt the CPU while holding m_guard.
@@ -395,6 +423,10 @@ void PhysicalCore::Interrupt() {
 
     if (notify_cv) {
         m_on_interrupt.notify_one();
+    }
+    if (m_virtual_ticking) {
+        // A core waiting to run (WaitForBudget) takes the interrupt instead.
+        Common::GuestTimeFreeze::NotifyBudgetWaiters();
     }
 }
 

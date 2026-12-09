@@ -3,6 +3,7 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "common/cpu_features.h"
 #include "common/settings.h"
 #include "core/arm/dynarmic/arm_dynarmic.h"
 #include "core/arm/dynarmic/arm_dynarmic_32.h"
@@ -96,7 +97,11 @@ void DynarmicCallbacks32::CallSVC(u32 swi) {
 }
 
 void DynarmicCallbacks32::AddTicks(u64 ticks) {
-    ASSERT(!m_parent.m_uses_wall_clock && "Dynarmic ticking disabled");
+    if (m_parent.m_uses_wall_clock) {
+        // Multicore counts ticks only for EDEN_NX2_GUEST_TIME_LOCK=2: this core's guest time.
+        Common::GuestTimeFreeze::GuestTicks(ticks);
+        return;
+    }
     // Divide the number of ticks by the amount of CPU cores. TODO(Subv): This yields only a
     // rough approximation of the amount of executed ticks in the system, it may be thrown off
     // if not all cores are doing a similar amount of work. Instead of doing this, we should
@@ -109,7 +114,9 @@ void DynarmicCallbacks32::AddTicks(u64 ticks) {
 }
 
 u64 DynarmicCallbacks32::GetTicksRemaining() {
-    ASSERT(!m_parent.m_uses_wall_clock && "Dynarmic ticking disabled");
+    if (m_parent.m_uses_wall_clock) {
+        return Common::GuestTimeFreeze::GuestTicksRemaining();
+    }
     return std::max<s64>(m_parent.m_system.CoreTiming().downcount, 0);
 }
 
@@ -184,9 +191,11 @@ void ArmDynarmic32::MakeJit(Common::PageTable* page_table) {
     config.processor_id = std::uint8_t(m_core_index);
     config.global_monitor = &m_exclusive_monitor.monitor;
 
-    // Timing
-    config.wall_clock_cntpct = m_uses_wall_clock;
-    config.enable_cycle_counting = !m_uses_wall_clock;
+    // Timing. EDEN_NX2_GUEST_TIME_LOCK=2 counts instructions in multicore too: they move each
+    // core's guest time on (Common::GuestTimeFreeze::GuestTicks).
+    const bool virtual_ticks = m_uses_wall_clock && Common::GuestTimeFreeze::Ticking();
+    config.wall_clock_cntpct = m_uses_wall_clock && !virtual_ticks;
+    config.enable_cycle_counting = !m_uses_wall_clock || virtual_ticks;
 
     // Code cache size
 #if defined(ARCHITECTURE_arm64) || defined(__sun__) || defined(__NetBSD__) || defined(__DragonFly__) || defined(__OpenBSD__)

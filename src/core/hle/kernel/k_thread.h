@@ -183,6 +183,15 @@ public:
         return m_thread_id;
     }
 
+    /// EDEN_NX2_GUEST_TIME_LOCK=2 with instruction counting: the guest time this thread last ran
+    /// at, so the next core it runs on catches up to it (PhysicalCore::RunThread).
+    s64 GetVirtualTime() const {
+        return m_virtual_time;
+    }
+    void SetVirtualTime(s64 ns) {
+        m_virtual_time = ns;
+    }
+
     void ContinueIfHasKernelWaiters(KernelCore& kernel) {
         if (GetNumKernelWaiters() > 0) {
             Continue(kernel);
@@ -905,6 +914,7 @@ private:
     u64 m_virtual_affinity_mask{};
     KAffinityMask m_physical_affinity_mask{};
     u64 m_thread_id{};
+    s64 m_virtual_time{};
     std::atomic<s64> m_cpu_time{};
     KProcessAddress m_address_key{};
     KProcess* m_parent{};

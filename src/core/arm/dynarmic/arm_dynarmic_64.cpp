@@ -9,6 +9,7 @@
 #if defined(_M_X64) || defined(__x86_64__)
 #include <immintrin.h>
 #endif
+#include "common/cpu_features.h"
 #include "common/settings.h"
 #include "core/arm/dynarmic/arm_dynarmic.h"
 #include "core/arm/dynarmic/arm_dynarmic_64.h"
@@ -267,6 +268,12 @@ void DynarmicCallbacks64::ExceptionRaised(u64 pc, Dynarmic::A64::Exception excep
     case Dynarmic::A64::Exception::SendEvent:
     case Dynarmic::A64::Exception::SendEventLocal:
     case Dynarmic::A64::Exception::Yield:
+        // The x64 A64 translator always hooks hints. EDEN_NX2_GUEST_TIME_LOCK=2: a spin on
+        // WFE/WFI/YIELD waits for time to pass, as a clock read does.
+        if (exception != Dynarmic::A64::Exception::SendEvent &&
+            exception != Dynarmic::A64::Exception::SendEventLocal) {
+            Common::GuestTimeFreeze::GuestSpin(Common::GuestTimeFreeze::Spin::Hint);
+        }
         if (Kernel::Nx2ThreadStats::g_enabled) {
             Kernel::Nx2ThreadStats::CountHint(
                 Kernel::Nx2ThreadStats::t_run,
@@ -296,7 +303,11 @@ void DynarmicCallbacks64::CallSVC(u32 svc) {
 }
 
 void DynarmicCallbacks64::AddTicks(u64 ticks) {
-    ASSERT(!m_parent.m_uses_wall_clock && "Dynarmic ticking disabled");
+    if (m_parent.m_uses_wall_clock) {
+        // Multicore counts ticks only for EDEN_NX2_GUEST_TIME_LOCK=2: this core's guest time.
+        Common::GuestTimeFreeze::GuestTicks(ticks);
+        return;
+    }
     // Divide the number of ticks by the amount of CPU cores. TODO(Subv): This yields only a
     // rough approximation of the amount of executed ticks in the system, it may be thrown off
     // if not all cores are doing a similar amount of work. Instead of doing this, we should
@@ -309,7 +320,9 @@ void DynarmicCallbacks64::AddTicks(u64 ticks) {
 }
 
 u64 DynarmicCallbacks64::GetTicksRemaining() {
-    ASSERT(!m_parent.m_uses_wall_clock && "Dynarmic ticking disabled");
+    if (m_parent.m_uses_wall_clock) {
+        return Common::GuestTimeFreeze::GuestTicksRemaining();
+    }
     return std::max<s64>(m_parent.m_system.CoreTiming().downcount, 0);
 }
 
@@ -424,12 +437,14 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
     // Unpredictable instructions
     config.define_unpredictable_behaviour = true;
 
-    // Timing
-    config.wall_clock_cntpct = m_uses_wall_clock;
-    config.enable_cycle_counting = !m_uses_wall_clock;
+    // Timing. EDEN_NX2_GUEST_TIME_LOCK=2 counts instructions in multicore too: they move each
+    // core's guest time on (Common::GuestTimeFreeze::GuestTicks).
+    const bool virtual_ticks = m_uses_wall_clock && Common::GuestTimeFreeze::Ticking();
+    config.wall_clock_cntpct = m_uses_wall_clock && !virtual_ticks;
+    config.enable_cycle_counting = !m_uses_wall_clock || virtual_ticks;
 
 #if defined(ARCHITECTURE_x86_64)
-    if (m_uses_wall_clock && page_table) {
+    if (m_uses_wall_clock && !virtual_ticks && page_table) {
         if (const auto* mode = m_system.CoreTiming().InlineCntpctMode()) {
             config.inline_cntpct_mode = mode;
             config.inline_cntpct_factor = &Common::g_wall_clock.cntpct_rdtsc_factor;

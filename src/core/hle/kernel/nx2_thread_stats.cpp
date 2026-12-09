@@ -283,6 +283,12 @@ void MaybeReport(u64 now) {
 
 } // Anonymous namespace
 
+void RequestStackDump() {
+    if (g_stack_dumps_left.load(std::memory_order_relaxed) != 0) {
+        g_stack_dump_due.store(true, std::memory_order_relaxed);
+    }
+}
+
 bool TakeStackDump() {
     return g_stack_dump_due.load(std::memory_order_relaxed) &&
            g_stack_dump_due.exchange(false, std::memory_order_relaxed);

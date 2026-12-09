@@ -6,6 +6,7 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstdlib>
 #include <limits>
 #include <mutex>
@@ -14,9 +15,11 @@
 #include <iterator>
 #include <optional>
 #include <algorithm>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
+#include <fmt/format.h>
 #ifdef _WIN32
 #include <windows.h>
 #elif defined(__DragonFly__) || defined(__FreeBSD__)
@@ -400,6 +403,34 @@ s64 HostNs() {
 }
 // What keeps the timing thread from moving guest time on to the next event.
 enum class Hold { None, Cores, Scope, Gpu };
+constexpr size_t MaxVirtualCores = 8;
+constexpr u8 CoreAbsent = 0; // not a running guest core (yet)
+constexpr u8 CoreBusy = 1;
+constexpr u8 CoreIdle = 2;
+// A guest core: what it did that moved virtual time on (written only by its host thread) and,
+// when ticking, its own time.
+struct alignas(64) VirtualCoreCounters {
+    std::atomic<u64> reads{};
+    std::atomic<u64> svcs{};
+    std::atomic<u64> yields{};
+    std::atomic<u64> hints{};
+    std::atomic<u32> last_svc{~0U};
+    std::atomic<u8> state{CoreAbsent};
+    std::atomic<bool> in_guest{}; // ticking: in the JIT's Run (PhysicalCore::RunThread)
+    // Only moves on: the core's host thread adds to it, others raise it (RaiseTo).
+    std::atomic<s64> local{VirtualStartNs};
+    u64 rem_ps{}; // the core's host thread: picoseconds of ticks not yet a whole ns
+};
+void RaiseTo(std::atomic<s64>& value, s64 to) {
+    s64 current = value.load(std::memory_order_acquire);
+    while (current < to &&
+           !value.compare_exchange_weak(current, to, std::memory_order_acq_rel,
+                                        std::memory_order_acquire)) {
+    }
+}
+void Bump(std::atomic<u64>& counter) {
+    counter.store(counter.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+}
 struct VirtualClock {
     std::atomic<s64> now{VirtualStartNs};
     std::atomic<s64> limit{std::numeric_limits<s64>::max()}; // reads stop here: the next event
@@ -410,7 +441,23 @@ struct VirtualClock {
     std::mutex probe_mutex;
     GuestTimeFreeze::GpuPendingProbe probe{}; // guarded by probe_mutex
     void* probe_context{};
+    GuestTimeFreeze::CoreReporter reporter{}; // guarded by probe_mutex
+    void* reporter_context{};
+    std::array<VirtualCoreCounters, MaxVirtualCores> per_core{};
+    std::array<std::array<u64, 4>, MaxVirtualCores> reported{}; // timing thread: at the last step
     const s64 quantum = std::max<s64>(0, EnvNumber("EDEN_NX2_GUEST_TIME_LOCK_READ_NS", 50));
+    const s64 svc_ns = std::max<s64>(0, EnvNumber("EDEN_NX2_GUEST_TIME_LOCK_SVC_NS", 100));
+    const s64 yield_ns = std::max<s64>(0, EnvNumber("EDEN_NX2_GUEST_TIME_LOCK_YIELD_NS", 1000));
+    const s64 hint_ns = std::max<s64>(0, EnvNumber("EDEN_NX2_GUEST_TIME_LOCK_HINT_NS", 1000));
+    const s64 tick_ps = std::max<s64>(0, EnvNumber("EDEN_NX2_GUEST_TIME_LOCK_TICK_PS", 400));
+    const bool ticking = tick_ps != 0;
+    const s64 slice_ns =
+        std::max<s64>(1, EnvNumber("EDEN_NX2_GUEST_TIME_LOCK_SLICE_US", 10)) * 1'000;
+    const s64 window_ns = std::max<s64>(
+        slice_ns, EnvNumber("EDEN_NX2_GUEST_TIME_LOCK_WINDOW_US", 100) * 1'000);
+    std::mutex budget_mutex;
+    std::condition_variable budget_cv;
+    std::atomic<int> budget_waiters{};
     const s64 stuck_ns =
         std::max<s64>(1, EnvNumber("EDEN_NX2_GUEST_TIME_LOCK_STUCK_MS", 1000)) * 1'000'000;
     const u64 log_every =
@@ -437,12 +484,15 @@ struct VirtualClock {
     std::atomic<s64> wait_gpu_ns{};
     std::atomic<u64> gpu_stalls{};
     std::atomic<u64> presents{};
+    std::atomic<s64> ticked_ns{};      // all cores' time from retired instructions
+    std::atomic<s64> budget_wait_ns{}; // host time cores waited at their event or window
 };
 VirtualClock& VClock() {
     static VirtualClock clock;
     return clock;
 }
 thread_local bool t_guest_core{};
+thread_local size_t t_guest_core_index{MaxVirtualCores};
 
 void WakeVirtualTimer(VirtualClock& c) {
     if (Event* const timer = c.timer.load(std::memory_order_acquire)) {
@@ -450,11 +500,10 @@ void WakeVirtualTimer(VirtualClock& c) {
     }
 }
 
-// Guest time now. A read on a guest core moves it on by the read quantum, up to the next event.
-s64 ReadVirtual() {
-    VirtualClock& c = VClock();
+// Moves guest time on by `quantum`, up to the next event, and returns it.
+s64 Creep(VirtualClock& c, s64 quantum) {
     s64 v = c.now.load(std::memory_order_acquire);
-    if (!t_guest_core || c.quantum == 0) {
+    if (quantum == 0) {
         return v;
     }
     while (true) {
@@ -462,7 +511,7 @@ s64 ReadVirtual() {
         if (v >= limit) {
             return v;
         }
-        const s64 next = std::min(v + c.quantum, limit);
+        const s64 next = std::min(v + quantum, limit);
         if (c.now.compare_exchange_weak(v, next, std::memory_order_acq_rel,
                                         std::memory_order_acquire)) {
             if (next == limit) {
@@ -470,6 +519,144 @@ s64 ReadVirtual() {
             }
             return next;
         }
+    }
+}
+
+// The calling thread's guest core, when it is one.
+VirtualCoreCounters* MyCore(VirtualClock& c) {
+    return t_guest_core && t_guest_core_index < MaxVirtualCores ? &c.per_core[t_guest_core_index]
+                                                                 : nullptr;
+}
+
+void NotifyWaiters(VirtualClock& c) {
+    if (c.budget_waiters.load(std::memory_order_seq_cst) != 0) {
+        std::scoped_lock lock{c.budget_mutex};
+        c.budget_cv.notify_all();
+    }
+}
+
+// Ticking: guest time is the earliest busy core's time, never past the next event. With no busy
+// core the timing thread moves it.
+void AdvanceGlobal(VirtualClock& c) {
+    s64 earliest = std::numeric_limits<s64>::max();
+    bool any = false;
+    for (VirtualCoreCounters& core : c.per_core) {
+        if (core.state.load(std::memory_order_seq_cst) == CoreBusy) {
+            any = true;
+            earliest = std::min(earliest, core.local.load(std::memory_order_acquire));
+        }
+    }
+    if (!any) {
+        return;
+    }
+    const s64 limit = c.limit.load(std::memory_order_acquire);
+    const s64 target = std::min(earliest, limit);
+    s64 v = c.now.load(std::memory_order_acquire);
+    while (true) {
+        if (v >= target) {
+            return;
+        }
+        if (c.now.compare_exchange_weak(v, target, std::memory_order_acq_rel,
+                                        std::memory_order_acquire)) {
+            break;
+        }
+    }
+    if (target >= limit) {
+        WakeVirtualTimer(c); // the next event is due
+    }
+    NotifyWaiters(c);
+}
+
+// Where core `self`'s time must stop: the next event, the window ahead of the other cores that
+// run guest code, or the end of its slice (on a fixed grid of its own time, where it looks at
+// interrupts). Only cores in guest code bound the window: one waiting here, or busy outside
+// guest code (a long HLE call, a host wait), holds guest time but not the others, so the core
+// furthest behind in guest code can always run, and no two cores wait for each other.
+s64 BudgetEnd(VirtualClock& c, const VirtualCoreCounters& self, s64 local) {
+    s64 behind = std::numeric_limits<s64>::max();
+    for (const VirtualCoreCounters& core : c.per_core) {
+        if (&core != &self && core.in_guest.load(std::memory_order_seq_cst) &&
+            core.state.load(std::memory_order_seq_cst) == CoreBusy) {
+            behind = std::min(behind, core.local.load(std::memory_order_acquire));
+        }
+    }
+    const s64 window_end = behind == std::numeric_limits<s64>::max()
+                               ? std::numeric_limits<s64>::max()
+                               : behind + c.window_ns;
+    const s64 grid = (local / c.slice_ns + 1) * c.slice_ns;
+    return std::min({c.limit.load(std::memory_order_acquire), window_end, grid});
+}
+
+// Moves the calling guest core's time on by `quantum` (ticking: its own; otherwise guest time),
+// up to the next event, and returns it.
+s64 CoreCreep(VirtualClock& c, s64 quantum) {
+    VirtualCoreCounters* const core = c.ticking ? MyCore(c) : nullptr;
+    if (core == nullptr) {
+        return Creep(c, quantum);
+    }
+    const s64 local = core->local.load(std::memory_order_acquire);
+    const s64 limit = c.limit.load(std::memory_order_acquire);
+    if (quantum == 0 || local >= limit) {
+        return local;
+    }
+    const s64 next = std::min(local + quantum, limit);
+    RaiseTo(core->local, next);
+    if (next == limit) {
+        AdvanceGlobal(c);
+    }
+    return core->local.load(std::memory_order_acquire);
+}
+
+// Guest time now. A read on a guest core moves it on by the read quantum, up to the next event;
+// ticking, it reads the core's own time.
+s64 ReadVirtual() {
+    VirtualClock& c = VClock();
+    if (!t_guest_core) {
+        return c.now.load(std::memory_order_acquire);
+    }
+    if (t_guest_core_index < MaxVirtualCores) {
+        Bump(c.per_core[t_guest_core_index].reads);
+    }
+    return CoreCreep(c, c.quantum);
+}
+
+// Forced step `forced`: what each guest core did since the previous one, and, when it is logged,
+// what the kernel says the cores run.
+void ReportStuckCores(VirtualClock& c, u64 forced, bool log) {
+    std::string line;
+    const size_t cores =
+        std::min<size_t>(static_cast<size_t>(std::max(0, c.cores.load())), MaxVirtualCores);
+    for (size_t i = 0; i < cores; ++i) {
+        VirtualCoreCounters& counters = c.per_core[i];
+        const std::array<u64, 4> now{counters.reads.load(std::memory_order_relaxed),
+                                     counters.svcs.load(std::memory_order_relaxed),
+                                     counters.yields.load(std::memory_order_relaxed),
+                                     counters.hints.load(std::memory_order_relaxed)};
+        std::array<u64, 4>& before = c.reported[i];
+        if (log) {
+            const u8 state = counters.state.load(std::memory_order_relaxed);
+            fmt::format_to(std::back_inserter(line),
+                           " core{}: {} at {:+.3f} ms reads={} svcs={} yields={} hints={} "
+                           "last_svc={:#x};",
+                           i,
+                           state == CoreBusy   ? "busy"
+                           : state == CoreIdle ? "idle"
+                                               : "absent",
+                           static_cast<double>(counters.local.load(std::memory_order_relaxed) -
+                                               c.now.load(std::memory_order_relaxed)) /
+                               1e6,
+                           now[0] - before[0], now[1] - before[1], now[2] - before[2],
+                           now[3] - before[3], counters.last_svc.load(std::memory_order_relaxed));
+        }
+        before = now;
+    }
+    if (!log) {
+        return;
+    }
+    LOG_WARNING(Common, "GUEST TIME stuck #{}, per guest core since the last step:{}", forced, line);
+    std::scoped_lock lock{c.probe_mutex};
+    if (c.reporter != nullptr) {
+        c.reporter(c.reporter_context, forced == 1 || forced == 4 || forced == 16);
     }
 }
 
@@ -526,6 +713,15 @@ void AdvanceVirtual(VirtualClock& c, s64 v, s64 target, s64 host, s64 late_ns, b
     }
     (forced ? c.forced_ns : c.jumped_ns).fetch_add(target - v, std::memory_order_relaxed);
     (forced ? c.forced : c.jumps).fetch_add(1, std::memory_order_relaxed);
+    if (forced && c.ticking) {
+        // The busy cores that held it (outside guest code) go on from there.
+        for (VirtualCoreCounters& core : c.per_core) {
+            if (core.state.load(std::memory_order_seq_cst) == CoreBusy) {
+                RaiseTo(core.local, target);
+            }
+        }
+        NotifyWaiters(c);
+    }
     if (late_ns > 0) {
         // The host fell behind (the guest computed, the host stalled): go on from now.
         c.host_offset += late_ns;
@@ -545,16 +741,18 @@ void LogVirtualPresent(VirtualClock& c) {
     const s64 jumped = c.jumped_ns.load(std::memory_order_relaxed);
     const s64 forced = c.forced_ns.load(std::memory_order_relaxed);
     LOG_INFO(Common,
-             "GUEST TIME present {} guest_ms={:.3f} event_ms={:.3f} read_ms={:.3f} forced={} "
+             "GUEST TIME present {} guest_ms={:.3f} event_ms={:.3f} run_ms={:.3f} forced={} "
              "forced_ms={:.3f} jumps={} held_ms={:.1f} waited_ms cores/scope/gpu={:.1f}/{:.1f}/{:.1f} "
-             "gpu_stalls={}",
+             "gpu_stalls={} ticked_ms={:.1f} ahead_wait_ms={:.1f}",
              present, ms(guest), ms(jumped), ms(guest - jumped - forced),
              c.forced.load(std::memory_order_relaxed), ms(forced),
              c.jumps.load(std::memory_order_relaxed), ms(c.lag_ns.load(std::memory_order_relaxed)),
              ms(c.wait_cores_ns.load(std::memory_order_relaxed)),
              ms(c.wait_scope_ns.load(std::memory_order_relaxed)),
              ms(c.wait_gpu_ns.load(std::memory_order_relaxed)),
-             c.gpu_stalls.load(std::memory_order_relaxed));
+             c.gpu_stalls.load(std::memory_order_relaxed),
+             ms(c.ticked_ns.load(std::memory_order_relaxed)),
+             ms(c.budget_wait_ns.load(std::memory_order_relaxed)));
 }
 } // namespace
 
@@ -630,21 +828,172 @@ bool Virtual() {
     return VirtualMode();
 }
 
-void MarkGuestCoreThread() {
+void MarkGuestCoreThread(size_t core) {
     t_guest_core = true;
-    VClock().cores.fetch_add(1, std::memory_order_acq_rel);
+    t_guest_core_index = std::min(core, MaxVirtualCores);
+    VirtualClock& c = VClock();
+    if (VirtualCoreCounters* const mine = MyCore(c)) {
+        RaiseTo(mine->local, c.now.load(std::memory_order_acquire));
+        mine->state.store(CoreBusy, std::memory_order_seq_cst);
+    }
+    c.cores.fetch_add(1, std::memory_order_acq_rel);
 }
 
-void IdleEnter() {
+bool Ticking() {
+    return VirtualMode() && VClock().ticking;
+}
+
+void GuestTicks(u64 ticks) {
     VirtualClock& c = VClock();
+    VirtualCoreCounters* const core = MyCore(c);
+    if (core == nullptr) {
+        return;
+    }
+    const u64 ps = ticks * static_cast<u64>(c.tick_ps) + core->rem_ps;
+    const s64 ns = static_cast<s64>(ps / 1'000);
+    core->rem_ps = ps % 1'000;
+    if (ns != 0) {
+        core->local.fetch_add(ns, std::memory_order_acq_rel);
+        c.ticked_ns.fetch_add(ns, std::memory_order_relaxed);
+    }
+    AdvanceGlobal(c);
+    // A core waiting at its window may go on, even where guest time did not move.
+    NotifyWaiters(c);
+}
+
+void GuestCode(bool inside) {
+    VirtualClock& c = VClock();
+    if (VirtualCoreCounters* const core = c.ticking ? MyCore(c) : nullptr) {
+        core->in_guest.store(inside, std::memory_order_seq_cst);
+        if (!inside) {
+            NotifyWaiters(c); // no longer bounds the others' window
+        }
+    }
+}
+
+u64 GuestTicksRemaining() {
+    VirtualClock& c = VClock();
+    VirtualCoreCounters* const core = MyCore(c);
+    if (core == nullptr) {
+        return 1'000;
+    }
+    const s64 local = core->local.load(std::memory_order_acquire);
+    const s64 end = BudgetEnd(c, *core, local);
+    if (end <= local) {
+        return 0;
+    }
+    const u64 ps = static_cast<u64>(end - local) * 1'000;
+    if (ps <= core->rem_ps) {
+        return 1;
+    }
+    const u64 tick_ps = static_cast<u64>(c.tick_ps);
+    return (ps - core->rem_ps + tick_ps - 1) / tick_ps;
+}
+
+void WaitForBudget(const std::atomic<bool>& interrupted) {
+    VirtualClock& c = VClock();
+    VirtualCoreCounters* const core = c.ticking ? MyCore(c) : nullptr;
+    if (core == nullptr) {
+        return;
+    }
+    // With no timing thread (before it starts, at shutdown) nothing would move guest time on.
+    const auto may_run = [&] {
+        const s64 local = core->local.load(std::memory_order_acquire);
+        return BudgetEnd(c, *core, local) > local ||
+               c.timer.load(std::memory_order_acquire) == nullptr;
+    };
+    if (may_run()) {
+        return;
+    }
+    // All busy cores may be at the next event: guest time gets there and the event runs.
+    AdvanceGlobal(c);
+    if (may_run() || interrupted.load(std::memory_order_acquire)) {
+        return;
+    }
+    const s64 start = HostNs();
+    {
+        std::unique_lock lock{c.budget_mutex};
+        c.budget_waiters.fetch_add(1, std::memory_order_seq_cst);
+        while (!may_run() && !interrupted.load(std::memory_order_seq_cst)) {
+            c.budget_cv.wait_for(lock, std::chrono::microseconds{200});
+        }
+        c.budget_waiters.fetch_sub(1, std::memory_order_seq_cst);
+    }
+    c.budget_wait_ns.fetch_add(HostNs() - start, std::memory_order_relaxed);
+}
+
+void NotifyBudgetWaiters() {
+    NotifyWaiters(VClock());
+}
+
+void EnterThread(s64 thread_ns) {
+    VirtualClock& c = VClock();
+    if (VirtualCoreCounters* const core = c.ticking ? MyCore(c) : nullptr) {
+        RaiseTo(core->local, thread_ns);
+    }
+}
+
+s64 CoreNow() {
+    VirtualClock& c = VClock();
+    if (VirtualCoreCounters* const core = c.ticking ? MyCore(c) : nullptr) {
+        return core->local.load(std::memory_order_acquire);
+    }
+    return c.now.load(std::memory_order_acquire);
+}
+
+void GuestSvc(u32 svc) {
+    if (!VirtualMode() || !t_guest_core) {
+        return;
+    }
+    VirtualClock& c = VClock();
+    if (t_guest_core_index < MaxVirtualCores) {
+        VirtualCoreCounters& counters = c.per_core[t_guest_core_index];
+        Bump(counters.svcs);
+        counters.last_svc.store(svc, std::memory_order_relaxed);
+    }
+    CoreCreep(c, c.svc_ns);
+}
+
+void GuestSpin(Spin kind) {
+    if (!VirtualMode() || !t_guest_core) {
+        return;
+    }
+    VirtualClock& c = VClock();
+    if (t_guest_core_index < MaxVirtualCores) {
+        VirtualCoreCounters& counters = c.per_core[t_guest_core_index];
+        Bump(kind == Spin::Yield ? counters.yields : counters.hints);
+    }
+    CoreCreep(c, kind == Spin::Yield ? c.yield_ns : c.hint_ns);
+}
+
+void SetCoreReporter(CoreReporter reporter, void* context) {
+    VirtualClock& c = VClock();
+    std::scoped_lock lock{c.probe_mutex};
+    c.reporter = reporter;
+    c.reporter_context = context;
+}
+
+void IdleEnter(size_t core) {
+    VirtualClock& c = VClock();
+    if (c.ticking && core < MaxVirtualCores) {
+        // Out of the earliest-core set: guest time may move on to the next busy core.
+        c.per_core[core].state.store(CoreIdle, std::memory_order_seq_cst);
+        AdvanceGlobal(c);
+    }
     if (c.idle.fetch_add(1, std::memory_order_acq_rel) + 1 >=
         c.cores.load(std::memory_order_acquire)) {
         WakeVirtualTimer(c);
     }
 }
 
-void IdleExit() {
+void IdleExit(size_t core, s64 wake_ns) {
     VirtualClock& c = VClock();
+    if (c.ticking && core < MaxVirtualCores) {
+        // Busy first, so guest time can't move past it; then it runs from when it was woken.
+        VirtualCoreCounters& woken = c.per_core[core];
+        woken.state.store(CoreBusy, std::memory_order_seq_cst);
+        RaiseTo(woken.local, std::max(wake_ns, c.now.load(std::memory_order_acquire)));
+    }
     // Counted before the core leaves the idle count, so a check that read both sees one of them.
     c.idle_exits.fetch_add(1, std::memory_order_acq_rel);
     c.idle.fetch_sub(1, std::memory_order_acq_rel);
@@ -655,7 +1004,10 @@ void SetVirtualTimer(Event* event) {
 }
 
 void SetVirtualLimit(s64 ns) {
-    VClock().limit.store(ns, std::memory_order_release);
+    VirtualClock& c = VClock();
+    c.limit.store(ns, std::memory_order_release);
+    // Cores that stopped at the event that just ran go on.
+    NotifyWaiters(c);
 }
 
 void LowerVirtualLimit(s64 ns) {
@@ -709,7 +1061,8 @@ void VirtualWait(s64 next_ns) {
     const s64 stuck_after = hold == Hold::Scope ? c.stuck_ns * 10 : c.stuck_ns;
     if (c.cores.load(std::memory_order_acquire) != 0 && host - c.seen_host >= stuck_after) {
         const u64 forced = c.forced.load(std::memory_order_relaxed) + 1;
-        if (forced <= 16 || forced % 256 == 0) {
+        const bool log = forced <= 16 || forced % 256 == 0;
+        if (log) {
             LOG_WARNING(Common,
                         "GUEST TIME forced step #{} of {:.3f} ms to the next event: no guest time "
                         "for {} ms of host time ({})",
@@ -717,8 +1070,11 @@ void VirtualWait(s64 next_ns) {
                         (host - c.seen_host) / 1'000'000,
                         hold == Hold::Gpu     ? "the GPU has queued work"
                         : hold == Hold::Scope ? "a GPU drain or hitch scope is open"
-                                              : "guest cores run without reading the clock");
+                        : c.ticking ? "a busy guest core's time does not move: it waits outside "
+                                      "guest code"
+                                    : "guest cores run without reading the clock");
         }
+        ReportStuckCores(c, forced, log);
         AdvanceVirtual(c, v, target, host, std::max<s64>(0, host - (target + c.host_offset)),
                        true);
         return;

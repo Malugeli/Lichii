@@ -6,6 +6,7 @@
 #include <chrono>
 #include <thread>
 
+#include "common/cpu_features.h"
 #include "common/scope_exit.h"
 #include "core/core.h"
 #include "core/core_timing.h"
@@ -165,6 +166,11 @@ void SleepThread(Core::System& system, s64 ns) {
     const auto yield_type = static_cast<Svc::YieldType>(ns);
 
     LOG_TRACE(Kernel_SVC, "called nanoseconds={}", ns);
+
+    if (ns <= 0) {
+        // EDEN_NX2_GUEST_TIME_LOCK=2: a yield loop waits for time to pass, as a clock read does.
+        Common::GuestTimeFreeze::GuestSpin(Common::GuestTimeFreeze::Spin::Yield);
+    }
 
     // When the input tick is positive, sleep.
     if (ns > 0) {

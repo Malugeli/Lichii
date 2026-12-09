@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <vector>
 
 #include "core/arm/arm_interface.h"
@@ -67,6 +68,9 @@ public:
         return m_core_index;
     }
 
+    /// EDEN_NX2_GUEST_TIME_LOCK=2, when guest time is stuck: what this core runs (any thread).
+    std::string DescribeForVirtualClock();
+
 private:
     const std::size_t m_core_index;
     // EDEN_NX2_IDLE_STATS=1: every 10 s, each core logs how often it went idle, how many of those
@@ -81,6 +85,10 @@ private:
     bool m_is_single_core{};
     // EDEN_NX2_GUEST_TIME_LOCK=2: counted idle for the virtual guest clock until woken (m_guard).
     bool m_virtual_idle{};
+    // ...and the JIT counts instructions (multicore): RunThread paces the core.
+    const bool m_virtual_ticking;
+    // ...and for its stuck report: the last SVC a thread began on this core.
+    std::atomic<u32> m_svc{~0U};
 
     mutable const KThread* m_loaded_thread{};
     mutable const KProcess* m_loaded_process{};
