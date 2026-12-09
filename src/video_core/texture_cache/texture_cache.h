@@ -637,7 +637,8 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
             }
         }
     };
-    const u64 usage_at_start = total_used_memory;
+    // Without the memory queued write-backs give back once they land (UsedMemory).
+    const u64 usage_at_start = UsedMemory();
     Configure(false);
     // Images newer ones partly overwrote (BadOverlap: their bytes belong to the newer images, so
     // they are dropped without a download) get a tighter age under memory pressure so transient
@@ -671,8 +672,10 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
     if (!out_of_memory) {
         FlushWriteBacks();
     }
-    if (out_of_memory || total_used_memory >= critical_memory ||
-        (at_critical && total_used_memory >= usage_at_start)) {
+    // Images whose write-backs wait in gc_write_backs are freed already (UsedMemory): counted as
+    // used, they took the aggressive pass after every pass that only queued write-backs.
+    if (out_of_memory || UsedMemory() >= critical_memory ||
+        (at_critical && UsedMemory() >= usage_at_start)) {
         Configure(true);
         Collect();
     }
