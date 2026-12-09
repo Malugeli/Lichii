@@ -1024,6 +1024,55 @@ private:
         bool gob_view{};
     };
     std::deque<AsyncOverlapDownload> async_overlap_downloads;
+    /// GPU-written images the collector picked, waiting for the GPU to finish the copies of their
+    /// write-back (RunGarbageCollector used to wait for all GPU work instead: a 2.9 s frame in
+    /// Ocarina when the worker was behind). Each stays registered and tracked, as it did during
+    /// that wait, and is written back and deleted once its copies are done (LandGcWriteBacks),
+    /// in the order queued. One used, GPU-written or loaded again since stays cached instead, as
+    /// if the collector had not picked it. Guest writes over one and GPU unmaps of one land it
+    /// first (waiting for its copies if need be), so they go over its bytes as they did.
+    /// EDEN_NX2_TC_SYNC_WRITEBACK=1: written back at once after a full GPU wait, as before.
+    struct GcWriteBack {
+        ImageId image_id;
+        u64 gpu_tick;          ///< The copies are done once the GPU is past it
+        u64 modification_tick; ///< The image's: newer, it holds data the copies lack
+        u64 load_tick;         ///< The image's: newer, it took guest memory's contents again
+        u64 queued_frame;      ///< frame_tick: an image used after it stays
+        boost::container::small_vector<BufferImageCopy, 16> copies;
+        decltype(std::declval<Runtime&>().DownloadStagingBuffer(size_t{}, true)) map;
+        const char* trace_reason; ///< DeleteReason when it was queued
+        u64 freed_bytes;          ///< Device memory the image gives back when it goes
+    };
+    std::deque<GcWriteBack> gc_write_backs;
+    u64 gc_write_back_bytes{};       ///< Staging memory the queue holds
+    u64 gc_write_back_freed_bytes{}; ///< Device memory the queue's images give back
+    struct GcWriteBackStats {
+        u64 queued{};
+        u64 landed{};
+        u64 kept{};        ///< Used, written or loaded again: stays cached
+        u64 early{};       ///< Landed for a guest write or GPU unmap over it
+        u64 early_waits{}; ///< Of those, ones whose copies the GPU had not finished
+        u64 sync_waits{};  ///< Batches written back after a full GPU wait
+        u64 max_bytes{};   ///< Most staging memory the queue held
+    } gc_write_back_stats;
+    [[nodiscard]] static bool SyncGcWriteBacks();
+    /// The device range a write-back of `image` lands in (all of it for a sparse or otherwise
+    /// non-contiguous image).
+    [[nodiscard]] static std::pair<DAddr, DAddr> GcWriteBackLanding(const ImageBase& image);
+    /// Writes back and deletes the queued images whose copies the GPU is done with.
+    void LandGcWriteBacks();
+    /// The guest wrote [cpu_addr, cpu_addr + size): queued write-backs under it land now, keeping
+    /// the written bytes (newer), with every one queued before them.
+    void LandGcWriteBacksUnder(DAddr cpu_addr, size_t size);
+    /// Lands the queue's first `count` write-backs, waiting for their copies if need be.
+    void LandGcWriteBacksEarly(size_t count, std::optional<std::pair<DAddr, DAddr>> guest_write);
+    void LandGcWriteBack(GcWriteBack& entry, std::optional<std::pair<DAddr, DAddr>> guest_write);
+    /// The image is deleted by another path: its write-back goes with it.
+    void DropGcWriteBack(ImageId image_id);
+    [[nodiscard]] bool OverlapsGcWriteBack(const ImageBase& image) const;
+    /// The collector's removal of an image (unregister, untrack, delete).
+    void RemoveCollectedImage(ImageId image_id, bool downloaded, bool download_queued,
+                              const char* reason);
     /// The GPU memory of an address space the cache has seen, or null.
     [[nodiscard]] std::shared_ptr<Tegra::MemoryManager> AddressSpaceMemory(size_t as_id);
     void FinishAsyncOverlapDownloads(bool wait_all);

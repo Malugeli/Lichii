@@ -185,7 +185,8 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
     // the pass's modes see it already.
     u64 pending_freed_bytes = 0;
     const auto UsedMemory = [&] {
-        return total_used_memory - (std::min)(total_used_memory, pending_freed_bytes);
+        const u64 freed = pending_freed_bytes + gc_write_back_freed_bytes;
+        return total_used_memory - (std::min)(total_used_memory, freed);
     };
     const auto Configure = [&](bool allow_aggressive) {
         high_priority_mode = out_of_memory || at_critical || UsedMemory() >= expected_memory;
@@ -231,6 +232,14 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
     // write-backs (each wait was 5-10 ms, several a second in combat); they reach guest memory
     // when the GPU is done with them.
     bool async_downloads = download_overlaps && AsyncOverlapDownloadsEnabled();
+    // Write-backs of the images this pass deletes wait in gc_write_backs for their copies, not
+    // for all GPU work, except when an image could not be made (the memory is needed now).
+    bool carry_write_backs = false;
+    if constexpr (requires { runtime.CurrentTick(); }) {
+        carry_write_backs = !out_of_memory && !SyncGcWriteBacks();
+    }
+    // Staging memory the queue may hold: past it, GPU-written images wait for a later pass.
+    static constexpr u64 MaxGcWriteBackBytes = 256_MiB;
     KeepRanges keep;
     WritebackRanges::TickedRanges keep_ticks;
     const auto CanEvict = [this, &high_priority_mode, &aggressive_mode, &evict_old_costly,
@@ -283,9 +292,13 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
         }
     };
     const auto IsPending = [&](ImageId image_id) {
-        return std::ranges::any_of(pending_write_backs, [image_id](const PendingWriteBack& entry) {
-            return entry.image_id == image_id;
-        });
+        return std::ranges::any_of(pending_write_backs,
+                                   [image_id](const PendingWriteBack& entry) {
+                                       return entry.image_id == image_id;
+                                   }) ||
+               std::ranges::any_of(gc_write_backs, [image_id](const GcWriteBack& entry) {
+                   return entry.image_id == image_id;
+               });
     };
     // The device range a write-back lands in. A sparse or otherwise non-contiguous image's guest
     // range maps to device memory in pieces, not to [cpu_addr, cpu_addr_end): everything.
@@ -312,30 +325,45 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
     // `download_queued`: an overlap write-back still reads the image on the GPU.
     const auto RemoveImage = [this](ImageId image_id, bool downloaded, bool download_queued,
                                     const char* reason) {
-        auto& image = slot_images[image_id];
-        if (True(image.flags & ImageFlagBits::Tracked)) {
-            UntrackImage(image, image_id);
-        }
-        if constexpr (requires(const Image& img) { img.MemoryBlock(); }) {
-            const auto block = image.MemoryBlock();
-            if (block.block != 0) {
-                const auto it = block_image_bytes.find(block.block);
-                if (it != block_image_bytes.end()) {
-                    it->second -= (std::min)(it->second, block.size);
-                }
-            }
-        }
-        ++(True(image.flags & ImageFlagBits::CostlyLoad) ? gc_costly_deletes : gc_deletes);
-        trace_delete_flags = static_cast<u32>(image.flags);
-        trace_delete_downloaded = downloaded;
-        UnregisterImage(image_id);
-        trace_delete_reason = reason;
-        DeleteImage(image_id, !download_queued && image.scale_tick > frame_tick + 5);
+        RemoveCollectedImage(image_id, downloaded, download_queued, reason);
     };
     const auto FlushWriteBacks = [&] {
         if (pending_write_backs.empty()) {
             return;
         }
+        if constexpr (requires { runtime.CurrentTick(); }) {
+            if (carry_write_backs) {
+                const u64 gpu_tick = runtime.CurrentTick();
+                for (PendingWriteBack& entry : pending_write_backs) {
+                    Image& image = slot_images[entry.image_id];
+                    const u64 freed = (image.HasScaled() ? GetScaledImageSizeBytes(image) : 0) +
+                                      ImageMemoryBytes(image);
+                    gc_write_backs.push_back(GcWriteBack{
+                        .image_id = entry.image_id,
+                        .gpu_tick = gpu_tick,
+                        .modification_tick = image.modification_tick,
+                        .load_tick = image.load_tick,
+                        .queued_frame = frame_tick,
+                        .copies = std::move(entry.copies),
+                        .map = entry.map,
+                        .trace_reason = entry.trace_reason,
+                        .freed_bytes = freed,
+                    });
+                    // The queue gives it back now.
+                    entry.reserved = false;
+                    gc_write_back_bytes += entry.map.mapped_span.size();
+                    gc_write_back_freed_bytes += freed;
+                    ++gc_write_back_stats.queued;
+                }
+                gc_write_back_stats.max_bytes =
+                    (std::max)(gc_write_back_stats.max_bytes, gc_write_back_bytes);
+                pending_write_backs.clear();
+                pending_write_back_bytes = 0;
+                pending_freed_bytes = 0;
+                return;
+            }
+        }
+        ++gc_write_back_stats.sync_waits;
         runtime.Finish();
         // A guest CPU write into memory the buffer cache holds GPU-written bytes of is stored at
         // once and reaches this cache only later (OnCacheInvalidations, which waits for this
@@ -440,13 +468,22 @@ void TextureCache<P>::RunGarbageCollector(bool out_of_memory, bool at_critical) 
     const auto Cleanup = [this, &num_iterations, &high_priority_mode, &aggressive_mode, &CanEvict,
                           &keep, &keep_ticks, out_of_memory, &overlap_downloads, download_overlaps,
                           async_downloads, &QueueWriteBack, &FlushWriteBacks, &IsPending,
-                          &OverlapsPending, &DeleteReason, &RemoveImage,
-                          &UsedMemory](ImageId image_id) {
+                          &OverlapsPending, &DeleteReason, &RemoveImage, &UsedMemory,
+                          &carry_write_backs](ImageId image_id) {
         if (num_iterations == 0) {
             return true;
         }
         bool must_download = false;
         if (IsPending(image_id) || !CanEvict(image_id, &must_download)) {
+            return false;
+        }
+        // A queued write-back under it lands later, and what this one marks or writes goes over
+        // it: it waits for a later pass, as does one over this pass's write-backs once they are
+        // queued (FlushWriteBacks below would not land them first). So does a GPU-written image
+        // while the queue is full.
+        if ((!gc_write_backs.empty() && OverlapsGcWriteBack(slot_images[image_id])) ||
+            (carry_write_backs && !must_download && OverlapsPending(slot_images[image_id])) ||
+            (carry_write_backs && must_download && gc_write_back_bytes >= MaxGcWriteBackBytes)) {
             return false;
         }
         // What this one marks (stale pages, a lost or queued write-back) goes over what queued
@@ -872,6 +909,185 @@ void TextureCache<P>::FinishAsyncOverlapDownloads(bool wait_all) {
             async_overlap_downloads.pop_front();
         }
     }
+}
+
+template <class P>
+bool TextureCache<P>::SyncGcWriteBacks() {
+    static const bool sync = [] {
+        const char* value = std::getenv("EDEN_NX2_TC_SYNC_WRITEBACK");
+        return value != nullptr && value[0] == '1';
+    }();
+    return sync;
+}
+
+template <class P>
+std::pair<DAddr, DAddr> TextureCache<P>::GcWriteBackLanding(const ImageBase& image) {
+    return True(image.flags & (ImageFlagBits::Sparse | ImageFlagBits::NonContiguous))
+               ? std::pair<DAddr, DAddr>{0, ~DAddr{0}}
+               : std::pair<DAddr, DAddr>{image.cpu_addr, image.cpu_addr_end};
+}
+
+template <class P>
+bool TextureCache<P>::OverlapsGcWriteBack(const ImageBase& image) const {
+    const auto [begin, end] = GcWriteBackLanding(image);
+    return std::ranges::any_of(gc_write_backs, [&](const GcWriteBack& entry) {
+        const auto [queued_begin, queued_end] = GcWriteBackLanding(slot_images[entry.image_id]);
+        return queued_begin < end && begin < queued_end;
+    });
+}
+
+template <class P>
+void TextureCache<P>::LandGcWriteBacks() {
+    if constexpr (requires { runtime.CurrentTick(); }) {
+        while (!gc_write_backs.empty() && runtime.IsFree(gc_write_backs.front().gpu_tick)) {
+            GcWriteBack entry = std::move(gc_write_backs.front());
+            gc_write_backs.pop_front();
+            LandGcWriteBack(entry, std::nullopt);
+        }
+    }
+}
+
+template <class P>
+void TextureCache<P>::LandGcWriteBacksUnder(DAddr cpu_addr, size_t size) {
+    const DAddr end = cpu_addr + size;
+    size_t count = 0;
+    for (size_t index = 0; index < gc_write_backs.size(); ++index) {
+        bool under = false;
+        ForEachWrittenRange(slot_images[gc_write_backs[index].image_id],
+                            [&](DAddr begin, DAddr range_end) {
+                                under |= begin < end && cpu_addr < range_end;
+                            });
+        if (under) {
+            count = index + 1;
+        }
+    }
+    if (count != 0) {
+        LandGcWriteBacksEarly(count, std::pair<DAddr, DAddr>{cpu_addr, end});
+    }
+}
+
+template <class P>
+void TextureCache<P>::LandGcWriteBacksEarly(size_t count,
+                                            std::optional<std::pair<DAddr, DAddr>> guest_write) {
+    if constexpr (requires { runtime.CurrentTick(); }) {
+        // Those queued before land first, as they would have: their copies are done by then.
+        const u64 gpu_tick = gc_write_backs[count - 1].gpu_tick;
+        if (!runtime.IsFree(gpu_tick)) {
+            ++gc_write_back_stats.early_waits;
+            runtime.WaitForTick(gpu_tick);
+        }
+        for (size_t landed = 0; landed < count && !gc_write_backs.empty(); ++landed) {
+            GcWriteBack entry = std::move(gc_write_backs.front());
+            gc_write_backs.pop_front();
+            ++gc_write_back_stats.early;
+            LandGcWriteBack(entry, guest_write);
+        }
+    }
+}
+
+template <class P>
+void TextureCache<P>::LandGcWriteBack(GcWriteBack& entry,
+                                      std::optional<std::pair<DAddr, DAddr>> guest_write) {
+    if constexpr (requires { runtime.CurrentTick(); }) {
+        gc_write_back_bytes -=
+            (std::min)(gc_write_back_bytes, static_cast<u64>(entry.map.mapped_span.size()));
+        gc_write_back_freed_bytes -= (std::min)(gc_write_back_freed_bytes, entry.freed_bytes);
+        Image& image = slot_images[entry.image_id];
+        const bool unchanged =
+            True(image.flags & ImageFlagBits::Registered) &&
+            image.modification_tick == entry.modification_tick &&
+            image.load_tick == entry.load_tick &&
+            (image.last_lru_tick == ~u64{0} || image.last_lru_tick <= entry.queued_frame);
+        bool kept = !unchanged;
+        bool written = false;
+        if (unchanged) {
+            // As RunGarbageCollector's write-backs: inside a DownloadLanding over its device
+            // range, and not under a guest write still pending (it then stays cached).
+            const auto [landing_begin, landing_end] = GcWriteBackLanding(image);
+            const VideoCore::DownloadLanding landing{
+                landing_begin, landing_end, VideoCore::DownloadLanding::Source::TextureCache};
+            try {
+                if (pending_cpu_writes) {
+                    pending_cpu_writes([&](DAddr addr, size_t size) {
+                        kept |= addr < landing_end && landing_begin < addr + size;
+                    });
+                }
+                if (!kept) {
+                    KeepRanges newer;
+                    KeepNewerLanded(image, image.modification_tick, newer);
+                    if (guest_write) {
+                        // The guest's bytes are newer than the image's.
+                        ForEachWrittenRange(image, [&](DAddr begin, DAddr end) {
+                            const DAddr keep_begin = (std::max)(begin, guest_write->first);
+                            const DAddr keep_end = (std::min)(end, guest_write->second);
+                            if (keep_begin < keep_end) {
+                                newer.emplace_back(keep_begin, keep_end);
+                            }
+                        });
+                    }
+                    written = WriteBackImage(image, entry.copies, entry.map.mapped_span, newer);
+                }
+            } catch (const std::bad_alloc&) {
+                NoteHostOutOfMemory("write back", image);
+                kept = true;
+            }
+        }
+        runtime.FreeDeferredStagingBuffer(entry.map);
+        if (kept) {
+            ++gc_write_back_stats.kept;
+            return;
+        }
+        if (!written) {
+            MarkStale(image); // before UntrackImage (see MarkStale)
+        } else {
+            NoteFlushed(image);
+        }
+        ++gc_write_back_stats.landed;
+        ++gc_download_deletes;
+        RemoveCollectedImage(entry.image_id, true, false, entry.trace_reason);
+    }
+}
+
+template <class P>
+void TextureCache<P>::DropGcWriteBack(ImageId image_id) {
+    if constexpr (requires { runtime.CurrentTick(); }) {
+        const auto it = std::ranges::find_if(gc_write_backs, [image_id](const GcWriteBack& entry) {
+            return entry.image_id == image_id;
+        });
+        if (it == gc_write_backs.end()) {
+            return;
+        }
+        gc_write_back_bytes -=
+            (std::min)(gc_write_back_bytes, static_cast<u64>(it->map.mapped_span.size()));
+        gc_write_back_freed_bytes -= (std::min)(gc_write_back_freed_bytes, it->freed_bytes);
+        runtime.FreeDeferredStagingBuffer(it->map);
+        ++gc_write_back_stats.kept;
+        gc_write_backs.erase(it);
+    }
+}
+
+template <class P>
+void TextureCache<P>::RemoveCollectedImage(ImageId image_id, bool downloaded,
+                                           bool download_queued, const char* reason) {
+    auto& image = slot_images[image_id];
+    if (True(image.flags & ImageFlagBits::Tracked)) {
+        UntrackImage(image, image_id);
+    }
+    if constexpr (requires(const Image& img) { img.MemoryBlock(); }) {
+        const auto block = image.MemoryBlock();
+        if (block.block != 0) {
+            const auto it = block_image_bytes.find(block.block);
+            if (it != block_image_bytes.end()) {
+                it->second -= (std::min)(it->second, block.size);
+            }
+        }
+    }
+    ++(True(image.flags & ImageFlagBits::CostlyLoad) ? gc_costly_deletes : gc_deletes);
+    trace_delete_flags = static_cast<u32>(image.flags);
+    trace_delete_downloaded = downloaded;
+    UnregisterImage(image_id);
+    trace_delete_reason = reason;
+    DeleteImage(image_id, !download_queued && image.scale_tick > frame_tick + 5);
 }
 
 template <class P>
@@ -1537,6 +1753,18 @@ template <class P>
 void TextureCache<P>::TickFrame() {
     VideoCommon::GpuSplit::RenderOwned("TextureCache::TickFrame");
     FinishAsyncOverlapDownloads(false);
+    // After the overlap downloads queued before them, which are done by then.
+    LandGcWriteBacks();
+    if (StutterTrace::Enabled() && frame_tick % 600 == 0 &&
+        (gc_write_back_stats.queued != 0 || gc_write_back_stats.sync_waits != 0)) {
+        const GcWriteBackStats& stats = gc_write_back_stats;
+        LOG_INFO(HW_GPU,
+                 "Nx2GcWriteBack last 600 frames: queued={} landed={} kept={} early={} "
+                 "early_waits={} sync_waits={} max_staging_mib={} waiting={}",
+                 stats.queued, stats.landed, stats.kept, stats.early, stats.early_waits,
+                 stats.sync_waits, stats.max_bytes >> 20, gc_write_backs.size());
+        gc_write_back_stats = {};
+    }
     if (Common::DkbFrameTrace::Enabled()) {
         static u64 frames{};
         if (++frames % 600 == 0 && (overlap_download_batches != 0 || overlap_download_skips != 0 || join_writebacks != 0 ||
@@ -3122,6 +3350,9 @@ FramebufferId TextureCache<P>::GetFramebufferId(const RenderTargets& key) {
 template <class P>
 void TextureCache<P>::WriteMemory(DAddr cpu_addr, size_t size) {
     VideoCommon::GpuSplit::RenderOwned("TextureCache::WriteMemory");
+    if (!gc_write_backs.empty()) {
+        LandGcWriteBacksUnder(cpu_addr, size);
+    }
     if (!async_overlap_downloads.empty()) {
         KeepGuestWrite(cpu_addr, size);
     }
@@ -3172,6 +3403,9 @@ void TextureCache<P>::WriteDmaCopy(GPUVAddr src_addr, GPUVAddr dest_addr, size_t
     const std::optional<DAddr> dest = gpu_memory->GpuToCpuAddress(dest_addr);
     if (!src || !dest) {
         return;
+    }
+    if (!gc_write_backs.empty()) {
+        LandGcWriteBacksUnder(*dest, size);
     }
     if (!async_overlap_downloads.empty()) {
         KeepGuestWrite(*dest, size);
@@ -3396,6 +3630,22 @@ void TextureCache<P>::UnmapGPUMemory(size_t as_id, GPUVAddr gpu_addr, size_t siz
     VideoCommon::GpuSplit::RenderOwned("TextureCache::UnmapGPUMemory");
     if (!async_overlap_downloads.empty()) {
         CancelAsyncOverlapDownloadsGpu(as_id, gpu_addr, size);
+    }
+    if (!gc_write_backs.empty()) {
+        // Queued write-backs of images here land through the mapping they were made for, before
+        // the images below are gathered (landing deletes them).
+        boost::container::small_vector<ImageId, 16> unmapped;
+        ForEachImageInRegionGPU(as_id, gpu_addr, size,
+                                [&](ImageId id, Image&) { unmapped.push_back(id); });
+        size_t count = 0;
+        for (size_t index = 0; index < gc_write_backs.size(); ++index) {
+            if (std::ranges::find(unmapped, gc_write_backs[index].image_id) != unmapped.end()) {
+                count = index + 1;
+            }
+        }
+        if (count != 0) {
+            LandGcWriteBacksEarly(count, std::nullopt);
+        }
     }
     boost::container::small_vector<ImageId, 16> deleted_images;
     ForEachImageInRegionGPU(as_id, gpu_addr, size,
@@ -6847,6 +7097,9 @@ void TextureCache<P>::DeleteImage(ImageId image_id, bool immediate_delete) {
         if (async_decode->image_id == image_id) {
             async_decode->cancelled = true;
         }
+    }
+    if (!gc_write_backs.empty()) {
+        DropGcWriteBack(image_id);
     }
     // The slot can be reused before the next chunk. Return any staging at the current GPU tick
     // so already-recorded chunks can finish reading it.

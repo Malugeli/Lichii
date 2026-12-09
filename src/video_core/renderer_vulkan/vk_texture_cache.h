@@ -151,6 +151,9 @@ public:
 
     [[nodiscard]] bool IsFree(u64 tick) const noexcept;
 
+    /// Waits for the host GPU to reach `tick`, submitting it first if it is still recording.
+    void WaitForTick(u64 tick);
+
     u64 GetDeviceMemoryBudget() const;
 
     u64 GetDeviceHeapMemoryBudget() const;
