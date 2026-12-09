@@ -306,8 +306,14 @@ public:
     enum class SeparatePool : u32 {
         SparsePages,
         DeviceBuffers,
+        /// Images VMA would give memory of their own (see MemoryAllocator::AllocateImage), so
+        /// their blocks can come from the memory reserve: up to 16 MiB, and up to 64 MiB.
+        Images,
+        LargeImages,
+        Count,
     };
     static constexpr VkDeviceSize SeparatePoolBlockSize = DefaultSeparatePoolBlockSize;
+    static constexpr VkDeviceSize LargeImagePoolBlockSize = VkDeviceSize{64} << 20;
 
     VkDeviceSize GetDeviceBufferPoolBlockSize() const noexcept {
         return device_buffer_pool_block_size;
@@ -1455,7 +1461,9 @@ private:
     VkInstance instance;         ///< Vulkan instance.
     VmaAllocator allocator{};    ///< VMA allocator.
     mutable std::mutex separate_pools_mutex;
-    mutable std::array<std::array<VmaPool, VK_MAX_MEMORY_TYPES>, 2> separate_pools{};
+    mutable std::array<std::array<VmaPool, VK_MAX_MEMORY_TYPES>,
+                       static_cast<size_t>(SeparatePool::Count)>
+        separate_pools{};
     vk::DeviceDispatch dld;      ///< Device function pointers.
     vk::PhysicalDevice physical; ///< Physical device.
     vk::Device logical;          ///< Logical device.
