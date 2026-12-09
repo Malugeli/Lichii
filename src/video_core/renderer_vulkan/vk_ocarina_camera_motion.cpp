@@ -821,7 +821,7 @@ void OcarinaUpscaler::SaveSceneReference(VkImageView color) {
     auto& state = *impl;
     constexpr VkExtent2D extent{2560, 1440};
     if (!state.native_scene_view) {
-        constexpr VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
+        constexpr VkFormat format = VK_FORMAT_R16G16B16A16_SFLOAT;
         state.native_scene = CreateOcarinaImage(state.allocator, extent, format,
                                                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
         state.native_scene_view = CreateOcarinaView(state.device, *state.native_scene, format);
@@ -842,7 +842,8 @@ void OcarinaUpscaler::Composite4k(VkImageView native_composite, u64 frame) {
         return;
     }
     if (!state.composite_pass) {
-        constexpr VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
+        // Half floats, as the native scene: the presented frame can have 10 bits.
+        constexpr VkFormat format = VK_FORMAT_R16G16B16A16_SFLOAT;
         state.composite = CreateOcarinaImage(state.allocator, {3840, 2160}, format,
                                             VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
         state.composite_view = CreateOcarinaView(state.device, *state.composite, format);

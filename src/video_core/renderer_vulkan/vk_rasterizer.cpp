@@ -421,13 +421,14 @@ bool Oot4kDiag() {
     return enabled;
 }
 
-/// The game's final pass, which draws the image Ocarina presents (1.1.1; also in the 2.0.0
-/// pipeline caches). EDEN_NX2_OOT_4K_FINAL=<vertex hex>:<fragment hex> adds one more pair, for a
-/// version whose final pass compiles to other programs (EDEN_NX2_OOT_4K_DIAG logs the last
+/// The game's final pass, which draws the image Ocarina presents (1.1.1, and 2.0.0 with the
+/// same vertex program). EDEN_NX2_OOT_4K_FINAL=<vertex hex>:<fragment hex> adds one more pair,
+/// for a version whose final pass compiles to other programs (EDEN_NX2_OOT_4K_DIAG logs the last
 /// draw into a 2560x1440 target).
 bool IsOcarinaFinalPass(const std::array<u64, 6>& hashes) {
     constexpr u64 final_vertex = 0x16aff33d999f993fULL;
     constexpr u64 final_fragment = 0x52402d8e8ab55263ULL;
+    constexpr u64 final_fragment_2_0_0 = 0x5b1e35e21d880a91ULL;
     static const std::pair<u64, u64> extra = [] {
         const char* const value = std::getenv("EDEN_NX2_OOT_4K_FINAL");
         if (value == nullptr) {
@@ -442,7 +443,8 @@ bool IsOcarinaFinalPass(const std::array<u64, 6>& hashes) {
         return vertex != 0 && fragment != 0 && hashes[5] == fragment &&
                std::ranges::find(hashes, vertex) != hashes.end();
     };
-    return has(final_vertex, final_fragment) || has(extra.first, extra.second);
+    return has(final_vertex, final_fragment) || has(final_vertex, final_fragment_2_0_0) ||
+           has(extra.first, extra.second);
 }
 
 /// EDEN_NX2_OOT_4K_MATCH: which of the 4K present's checks to loosen, for a diagnosed mismatch
@@ -1935,7 +1937,10 @@ void RasterizerVulkan::NoteOcarinaDraw(const GraphicsPipeline& pipeline) {
         const auto target_id = texture_cache.GetRenderTargets().color_buffer_ids[0];
         if (target_id) {
             const auto& target = texture_cache.GetImageView(target_id);
+            // 2.0.0 draws its final pass into a 10-bit target; AccelerateDisplay checks what it
+            // holds (the presented colour space).
             const bool format_ok = target.format == PixelFormat::A8B8G8R8_SRGB ||
+                                   target.format == PixelFormat::A2B10G10R10_UNORM ||
                                    (Oot4kLoosened().srgb && target.format == PixelFormat::A8B8G8R8_UNORM);
             if (target.size.width == 2560 && target.size.height == 1440 && format_ok) {
                 oot_4k_guest_present = target.ImageHandle();
@@ -6878,7 +6883,8 @@ std::optional<FramebufferTextureInfo> RasterizerVulkan::AccelerateDisplay(
             LOG_INFO(Render_Vulkan,
                      "Ocarina 4K present check frame={} scene_frame={} dlss_frame={} "
                      "guest_present={} present_image_match={} size={}x{} scaled={} format={} "
-                     "eval_failed={} dumping={} present_addr={:#x} upscales={} | last_1440p_draw: "
+                     "eval_failed={} dumping={} present_addr={:#x} upscales={} color_space={} "
+                     "pixel_format={} | last_1440p_draw: "
                      "frame={} vs={:016x} fs={:016x} image_match={} addr={:#x} format={} "
                      "upscale={} | final_pass_draw: frame={} image_match={} addr={:#x} format={} "
                      "upscale={}",
@@ -6888,6 +6894,7 @@ std::optional<FramebufferTextureInfo> RasterizerVulkan::AccelerateDisplay(
                      info.image == oot_4k_guest_present, info.width, info.height, scaled,
                      static_cast<u32>(image_view->format), oot_live_dlss->EvaluationFailed(),
                      frame_dump.Capturing(), image_view->gpu_addr, oot_4k_upscales,
+                     static_cast<u32>(config.color_space), static_cast<u32>(config.pixel_format),
                      oot_4k_last_draw.frame, oot_4k_last_draw.vertex, oot_4k_last_draw.fragment,
                      oot_4k_last_draw.image == info.image, oot_4k_last_draw.gpu_addr,
                      oot_4k_last_draw.format, oot_4k_last_draw.upscale, oot_4k_final_draw.frame,
@@ -6902,11 +6909,28 @@ std::optional<FramebufferTextureInfo> RasterizerVulkan::AccelerateDisplay(
         info.image == oot_4k_guest_present ||
         (Oot4kLoosened().addr && oot_4k_guest_present_addr != 0 &&
          image_view->gpu_addr == oot_4k_guest_present_addr);
-    if (oot_4k_frame && info.image && oot_4k_guest_present != VK_NULL_HANDLE && oot_4k_image &&
-        info.image_view &&
-        info.width == 2560 && info.height == 1440 && !scaled &&
-        image_view->format == VideoCore::Surface::PixelFormat::A8B8G8R8_UNORM &&
-        !oot_live_dlss->EvaluationFailed() && !frame_dump.Capturing()) {
+    // The composite takes the HUD as the difference to an sRGB copy of the scene, so the presented
+    // image must hold sRGB-encoded values: 8 or 10 bits UNORM, presented as sRGB (not HDR10).
+    const bool srgb_encoded =
+        (image_view->format == VideoCore::Surface::PixelFormat::A8B8G8R8_UNORM ||
+         image_view->format == VideoCore::Surface::PixelFormat::A2B10G10R10_UNORM) &&
+        config.color_space == Tegra::ColorSpace::RGB709;
+    const bool oot_4k_candidate = oot_4k_frame && info.image &&
+                                  oot_4k_guest_present != VK_NULL_HANDLE && oot_4k_image &&
+                                  info.image_view && info.width == 2560 && info.height == 1440 &&
+                                  !scaled;
+    if (oot_4k_candidate && !srgb_encoded) {
+        static bool logged{};
+        if (!logged) {
+            logged = true;
+            LOG_WARNING(Render_Vulkan,
+                        "Ocarina temporal 4K not presented: the game presents format {} in colour "
+                        "space {}, and the 4K composite handles sRGB-encoded output only",
+                        static_cast<u32>(image_view->format), static_cast<u32>(config.color_space));
+        }
+    }
+    if (oot_4k_candidate && srgb_encoded && !oot_live_dlss->EvaluationFailed() &&
+        !frame_dump.Capturing()) {
         try {
             oot_live_dlss->Composite4k(info.image_view, render_trace_frame);
             info.image = oot_live_dlss->CompositedImage();
