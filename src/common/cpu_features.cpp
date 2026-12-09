@@ -406,7 +406,11 @@ void OnGuestPresent() {
         const s64 fps = fps_text != nullptr ? std::max<s64>(1, std::strtoll(fps_text, nullptr, 10)) : 60;
         const s64 second = static_cast<s64>(g_wall_clock.NsToTicks(std::chrono::seconds{1}));
         s.frame_ticks = second / fps;
-        s.idle_ticks = second / 4;
+        // At the cap with no host stall for this long, time may run one more frame: games that
+        // wait several vsyncs between presents (or load) must not crawl. Host stalls hold it.
+        const char* const idle_text = std::getenv("EDEN_NX2_GUEST_TIME_LOCK_IDLE_MS");
+        const s64 idle_ms = idle_text != nullptr ? std::max<s64>(1, std::strtoll(idle_text, nullptr, 10)) : 0;
+        s.idle_ticks = idle_ms != 0 ? second * idle_ms / 1000 : s.frame_ticks;
     }
     AdvanceCap(s, RawUptime(g_wall_clock.IsNative()));
 }
@@ -427,8 +431,8 @@ s64 WallClock::GetUptime() const {
     } else {
         value = GuestNow(s, raw);
         if (LockMode() && value == s.cap.load(std::memory_order_relaxed)) {
-            // At the cap with no present: a loading screen that presents nothing must still see
-            // time pass. After 250 ms at the cap while the host waits on nothing, allow one more frame.
+            // At the cap with no present: after idle_ticks at the cap while the host waits on
+            // nothing (no hitch scope open), allow one more frame.
             s64 since = s.capped_since.load(std::memory_order_relaxed);
             if (since == 0) {
                 s.capped_since.compare_exchange_strong(since, raw, std::memory_order_relaxed);
