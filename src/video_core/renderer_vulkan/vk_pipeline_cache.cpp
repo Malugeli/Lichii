@@ -1509,7 +1509,9 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
     pipeline_binaries = PipelineBinaries::Open(device, base_dir);
     // EDEN_NX2_LIBRARY_BINARIES: GPL shader libraries kept as pipeline binaries in a file of ours
     LibraryBinaries::Init(device.GetDispatchLoader(), *device.GetLogical(),
-                          device.IsKhrPipelineBinarySupported());
+                          device.IsKhrPipelineBinarySupported(), device.GetDriverID(),
+                          device.GetDriverVersion(), device.GetPipelineCacheUUID(),
+                          base_dir / "lichii-cache.v2.libraries.bin");
     // Without the lock: another emulator's appends are complete records or a cut-off tail.
     // The payload hashes are checked on the shader job workers.
     auto log_v2 = std::make_shared<CacheV2::LogFile>(CacheV2::ReadLogFile(

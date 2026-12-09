@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -10,6 +11,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -18,15 +20,21 @@
 
 #include "common/common_types.h"
 #include "common/logging.h"
+#include "common/zstd_compression.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
 /// EDEN_NX2_LIBRARY_BINARIES=capture|load|both, file EDEN_NX2_LIBRARY_BINARIES_FILE: the
 /// pre-rasterization and fragment shader libraries (GPL) kept as VK_KHR_pipeline_binary data in a
 /// file of our own, keyed by the driver's key of the library's create info (vkGetPipelineKeyKHR).
+/// The file (default lichii-cache.v2.libraries.bin in the title's shader folder) holds each
+/// library's binaries zstd-compressed, behind the driver's id, version and pipeline cache UUID:
+/// another driver ignores it.
 ///   capture: each library is built with VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR and its
 ///            binaries are kept; Save() writes them.
 ///   load:    a library whose key is in the file is created from the binaries; else built as usual.
 ///   both:    load, and capture what was not in the file.
+///   probe:   capture, then create the library again from the binaries just captured; only the
+///            binaries the driver accepts that way are kept (AMD 2.0.416 refused ~61 % of them).
 /// Unset: nothing changes (Create is the plain vkCreateGraphicsPipelines call).
 namespace Vulkan::LibraryBinaries {
 
@@ -59,17 +67,29 @@ namespace Detail {
 
 struct Span {
     size_t offset;
-    size_t size;
+    size_t size; ///< Stored (compressed) bytes
+    u64 raw;     ///< Bytes after decompression
 };
+
+/// A library's binaries as kept: zstd-compressed blob (see Decode for the blob)
+struct Stored {
+    std::vector<u8> data;
+    u64 raw{};
+};
+
+/// Driver id, driver version, pipeline cache UUID
+using Stamp = std::array<u8, 24>;
+constexpr char FileMagic[8] = {'L', 'B', 'I', 'N', '0', '0', '0', '2'};
 
 struct State {
     const vk::DeviceDispatch* dld{};
     VkDevice device{};
     std::filesystem::path path;
+    Stamp stamp{};
     std::vector<u8> file_data;                    ///< The loaded file, immutable after Init
     std::unordered_map<std::string, Span> loaded; ///< Key -> blob in file_data
     std::mutex mutex;
-    std::unordered_map<std::string, std::vector<u8>> captured; ///< Key -> blob, this process
+    std::unordered_map<std::string, Stored> captured; ///< Key -> blob, this process
     std::atomic<u64> key_ok{}, key_fail{}, key_ns{};
     std::atomic<u64> hit{}, hit_fail_binaries{}, hit_fail_pipeline{}, hit_ns{}, miss{};
     std::atomic<u64> captured_count{}, capture_dup{}, capture_create_fail{}, capture_get_fail{};
@@ -78,6 +98,7 @@ struct State {
     std::atomic<u32> logged{};
     std::atomic<u64> probe_ok{}, probe_fail{}, probe_ok_pre{}, probe_ok_frag{}, calls{};
     std::atomic<u64> plain_fail{};
+    std::atomic<u64> stored_bytes{}, probe_dropped{}, unpack_fail{};
 };
 
 inline State& Get() {
@@ -147,6 +168,17 @@ inline bool Decode(const u8* at, size_t size, Decoded& out) {
                        .pData = const_cast<u8*>(at)};
         at += data_size;
     }
+    return true;
+}
+
+/// The blob of a stored entry, decompressed
+inline bool Unpack(const u8* data, size_t size, u64 raw, std::vector<u8>& out) {
+    auto unpacked = Common::Compression::TryDecompressDataZSTD(std::span<const u8>{data, size},
+                                                               static_cast<size_t>(raw));
+    if (!unpacked || unpacked->size() != raw) {
+        return false;
+    }
+    out = std::move(*unpacked);
     return true;
 }
 
@@ -263,15 +295,22 @@ inline VkResult FromBlob(const vk::DeviceDispatch& dld, VkDevice device,
 inline void LogCounts(std::string_view when);
 
 /// Called once with the device (PipelineCache); loads the file in load/both mode.
-inline void Init(const vk::DeviceDispatch& dld, VkDevice device, bool binaries_enabled) {
+/// default_path: the file when EDEN_NX2_LIBRARY_BINARIES_FILE is unset.
+inline void Init(const vk::DeviceDispatch& dld, VkDevice device, bool binaries_enabled,
+                 VkDriverId driver_id, u32 driver_version, std::span<const u8, VK_UUID_SIZE> uuid,
+                 const std::filesystem::path& default_path) {
     if (GetMode() == Mode::Off) {
         return;
     }
     Detail::State& s = Detail::Get();
     s.dld = &dld;
     s.device = device;
+    const u32 id = static_cast<u32>(driver_id);
+    std::memcpy(s.stamp.data(), &id, 4);
+    std::memcpy(s.stamp.data() + 4, &driver_version, 4);
+    std::memcpy(s.stamp.data() + 8, uuid.data(), VK_UUID_SIZE);
     const char* file = std::getenv("EDEN_NX2_LIBRARY_BINARIES_FILE");
-    s.path = file ? std::filesystem::path{file} : std::filesystem::path{};
+    s.path = file ? std::filesystem::path{file} : default_path;
     if (!binaries_enabled || !dld.vkGetPipelineKeyKHR || !dld.vkCreatePipelineBinariesKHR) {
         LOG_WARNING(Render_Vulkan, "LIBRARY BINARIES: VK_KHR_pipeline_binary not enabled, off");
         s.dld = nullptr;
@@ -296,16 +335,22 @@ inline void Init(const vk::DeviceDispatch& dld, VkDevice device, bool binaries_e
     const auto parse_begin = std::chrono::steady_clock::now();
     const u8* at = s.file_data.data();
     const u8* end = at + s.file_data.size();
-    char magic[8]{};
     u64 count = 0;
-    bool ok = static_cast<size_t>(end - at) >= 8;
-    if (ok) {
-        std::memcpy(magic, at, 8);
-        at += 8;
-        ok = std::memcmp(magic, "LBIN0001", 8) == 0 && Detail::Take(at, end, count);
+    const size_t head = sizeof(Detail::FileMagic) + sizeof(Detail::Stamp);
+    if (static_cast<size_t>(end - at) < head ||
+        std::memcmp(at, Detail::FileMagic, sizeof(Detail::FileMagic)) != 0 ||
+        std::memcmp(at + sizeof(Detail::FileMagic), s.stamp.data(), s.stamp.size()) != 0) {
+        LOG_INFO(Render_Vulkan,
+                 "LIBRARY BINARIES load: {} is another format or another driver's, ignored",
+                 s.path.string());
+        s.file_data.clear();
+        return;
     }
+    at += head;
+    bool ok = Detail::Take(at, end, count);
     for (u64 i = 0; ok && i < count; ++i) {
         u32 key_size = 0;
+        u64 raw_size = 0;
         u64 blob_size = 0;
         ok = Detail::Take(at, end, key_size) && static_cast<size_t>(end - at) >= key_size;
         if (!ok) {
@@ -313,13 +358,14 @@ inline void Init(const vk::DeviceDispatch& dld, VkDevice device, bool binaries_e
         }
         std::string key(reinterpret_cast<const char*>(at), key_size);
         at += key_size;
-        ok = Detail::Take(at, end, blob_size) && static_cast<u64>(end - at) >= blob_size;
+        ok = Detail::Take(at, end, raw_size) && Detail::Take(at, end, blob_size) &&
+             static_cast<u64>(end - at) >= blob_size;
         if (!ok) {
             break;
         }
         s.loaded.emplace(std::move(key),
                          Detail::Span{static_cast<size_t>(at - s.file_data.data()),
-                                      static_cast<size_t>(blob_size)});
+                                      static_cast<size_t>(blob_size), raw_size});
         at += blob_size;
     }
     LOG_INFO(Render_Vulkan,
@@ -439,21 +485,33 @@ inline VkResult Create(const vk::DeviceDispatch& dld, VkDevice device,
                  s.loaded.contains(key), text);
     }
     if (Loads()) {
-        const u8* blob = nullptr;
-        size_t blob_size = 0;
+        std::vector<u8> unpacked;
+        bool found = false;
+        bool unpacked_ok = false;
         if (const auto it = s.loaded.find(key); it != s.loaded.end()) {
-            blob = s.file_data.data() + it->second.offset;
-            blob_size = it->second.size;
+            found = true;
+            unpacked_ok = Detail::Unpack(s.file_data.data() + it->second.offset, it->second.size,
+                                         it->second.raw, unpacked);
         }
-        std::vector<u8> captured_copy;
-        if (blob == nullptr && GetMode() == Mode::Both) {
-            std::scoped_lock lock{s.mutex};
-            if (const auto it = s.captured.find(key); it != s.captured.end()) {
-                captured_copy = it->second;
-                blob = captured_copy.data();
-                blob_size = captured_copy.size();
+        if (!found && GetMode() == Mode::Both) {
+            Detail::Stored copy;
+            {
+                std::scoped_lock lock{s.mutex};
+                if (const auto it = s.captured.find(key); it != s.captured.end()) {
+                    copy = it->second;
+                    found = true;
+                }
+            }
+            if (found) {
+                unpacked_ok = Detail::Unpack(copy.data.data(), copy.data.size(), copy.raw,
+                                             unpacked);
             }
         }
+        if (found && !unpacked_ok) {
+            ++s.unpack_fail;
+        }
+        const u8* const blob = unpacked_ok ? unpacked.data() : nullptr;
+        const size_t blob_size = unpacked.size();
         if (blob != nullptr) {
             const auto begin = std::chrono::steady_clock::now();
             int stage = 0;
@@ -470,7 +528,7 @@ inline VkResult Create(const vk::DeviceDispatch& dld, VkDevice device,
                                          : stage == 2 ? "vkCreateGraphicsPipelines"
                                                       : "decode",
                                          library->flags));
-        } else {
+        } else if (!found) {
             ++s.miss;
         }
     }
@@ -526,21 +584,14 @@ inline VkResult Create(const vk::DeviceDispatch& dld, VkDevice device,
     while (count > max && !s.binaries_per_capture_max.compare_exchange_weak(max, count)) {
     }
     const size_t blob_bytes = blob.size();
-    const std::vector<u8> blob_for_probe = GetMode() == Mode::Probe ? blob : std::vector<u8>{};
-    bool fresh = false;
-    {
-        std::scoped_lock lock{s.mutex};
-        if (!s.loaded.contains(key)) {
-            fresh = s.captured.try_emplace(std::move(key), std::move(blob)).second;
-        }
-    }
+    bool keep = true;
     if (GetMode() == Mode::Probe) {
         // EDEN_NX2_LIBRARY_BINARIES=probe: the library again from the binaries just captured,
         // with the identical create info; that one is returned (linked) when it was created.
         VkPipeline again = VK_NULL_HANDLE;
         int stage = 0;
-        const VkResult probe = Detail::FromBlob(dld, device, ci, blob_for_probe.data(),
-                                                blob_for_probe.size(), &again, stage);
+        const VkResult probe =
+            Detail::FromBlob(dld, device, ci, blob.data(), blob.size(), &again, stage);
         if (probe == VK_SUCCESS) {
             ++s.probe_ok;
             ++((library->flags & VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT)
@@ -550,15 +601,36 @@ inline VkResult Create(const vk::DeviceDispatch& dld, VkDevice device,
             *out = again;
         } else {
             ++s.probe_fail;
+            keep = false;
             Detail::LogFirst(fmt::format("probe: from just-captured binaries failed result={} "
                                          "call={} lib={:x}",
                                          static_cast<int>(probe), stage, library->flags));
         }
     }
-    if (fresh) {
-        ++s.captured_count;
-        s.captured_bytes += blob_bytes;
+    bool fresh = false;
+    if (keep) {
+        Detail::Stored stored{
+            .data = Common::Compression::CompressDataZSTDDefault(blob.data(), blob.size()),
+            .raw = blob_bytes,
+        };
+        const size_t stored_bytes = stored.data.size();
+        bool duplicate = false;
+        {
+            std::scoped_lock lock{s.mutex};
+            duplicate = s.loaded.contains(key);
+            if (!duplicate) {
+                fresh = s.captured.try_emplace(std::move(key), std::move(stored)).second;
+            }
+        }
+        if (fresh) {
+            ++s.captured_count;
+            s.captured_bytes += blob_bytes;
+            s.stored_bytes += stored_bytes;
+        }
     } else {
+        ++s.probe_dropped;
+    }
+    if (keep && !fresh) {
         ++s.capture_dup;
     }
     s.capture_ns += Detail::NsSince(capture_begin);
@@ -575,7 +647,8 @@ inline void LogCounts(std::string_view when) {
              "hit_ms_sum={:.1f} hit_fail_binaries={} hit_fail_pipeline={} miss={} captured={} "
              "capture_dup={} capture_create_fail={} capture_get_fail={} captured_bytes={} "
              "capture_ms_sum={:.1f} max_binaries_per_library={} plain={} loaded_entries={} "
-             "probe_ok={} (pre {} frag {}) probe_fail={} plain_fail={}",
+             "probe_ok={} (pre {} frag {}) probe_fail={} plain_fail={} stored_bytes={} "
+             "raw_per_library={} stored_per_library={} probe_dropped={} unpack_fail={}",
              when, static_cast<int>(GetMode()), s.key_ok.load(), s.key_fail.load(),
              s.key_ns.load() / 1e6, s.hit.load(), s.hit_ns.load() / 1e6,
              s.hit_fail_binaries.load(), s.hit_fail_pipeline.load(), s.miss.load(),
@@ -583,7 +656,10 @@ inline void LogCounts(std::string_view when) {
              s.capture_get_fail.load(), s.captured_bytes.load(), s.capture_ns.load() / 1e6,
              s.binaries_per_capture_max.load(), s.plain.load(), s.loaded.size(),
              s.probe_ok.load(), s.probe_ok_pre.load(), s.probe_ok_frag.load(),
-             s.probe_fail.load(), s.plain_fail.load());
+             s.probe_fail.load(), s.plain_fail.load(), s.stored_bytes.load(),
+             s.captured_count.load() ? s.captured_bytes.load() / s.captured_count.load() : 0,
+             s.captured_count.load() ? s.stored_bytes.load() / s.captured_count.load() : 0,
+             s.probe_dropped.load(), s.unpack_fail.load());
 }
 
 /// Writes the loaded and the captured entries to the file (capture/both with new entries)
@@ -602,29 +678,41 @@ inline void Save() {
     const std::filesystem::path temp = std::filesystem::path{s.path}.concat(".tmp");
     std::ofstream file(temp, std::ios::binary | std::ios::trunc);
     const u64 count = s.loaded.size() + s.captured.size();
-    file.write("LBIN0001", 8);
+    file.write(Detail::FileMagic, sizeof(Detail::FileMagic));
+    file.write(reinterpret_cast<const char*>(s.stamp.data()),
+               static_cast<std::streamsize>(s.stamp.size()));
     file.write(reinterpret_cast<const char*>(&count), sizeof(count));
-    u64 bytes = 16;
-    const auto write_entry = [&](const std::string& key, const u8* blob, u64 size) {
+    u64 bytes = sizeof(Detail::FileMagic) + s.stamp.size() + sizeof(count);
+    u64 raw_bytes = 0;
+    const auto write_entry = [&](const std::string& key, const u8* blob, u64 size, u64 raw) {
         const u32 key_size = static_cast<u32>(key.size());
         file.write(reinterpret_cast<const char*>(&key_size), sizeof(key_size));
         file.write(key.data(), key_size);
+        file.write(reinterpret_cast<const char*>(&raw), sizeof(raw));
         file.write(reinterpret_cast<const char*>(&size), sizeof(size));
         file.write(reinterpret_cast<const char*>(blob), static_cast<std::streamsize>(size));
-        bytes += sizeof(key_size) + key_size + sizeof(size) + size;
+        bytes += sizeof(key_size) + key_size + sizeof(raw) + sizeof(size) + size;
+        raw_bytes += raw;
     };
     for (const auto& [key, span] : s.loaded) {
-        write_entry(key, s.file_data.data() + span.offset, span.size);
+        write_entry(key, s.file_data.data() + span.offset, span.size, span.raw);
     }
-    for (const auto& [key, blob] : s.captured) {
-        write_entry(key, blob.data(), blob.size());
+    for (const auto& [key, stored] : s.captured) {
+        write_entry(key, stored.data.data(), stored.data.size(), stored.raw);
     }
+    const bool written = file.good();
     file.close();
     std::error_code ec;
-    std::filesystem::rename(temp, s.path, ec);
+    if (written) {
+        std::filesystem::rename(temp, s.path, ec);
+    } else {
+        std::filesystem::remove(temp, ec);
+    }
     LogCounts("save");
-    LOG_INFO(Render_Vulkan, "LIBRARY BINARIES saved file={} entries={} bytes={} ok={} ms={:.1f}",
-             s.path.string(), count, bytes, !ec, Detail::NsSince(begin) / 1e6);
+    LOG_INFO(Render_Vulkan,
+             "LIBRARY BINARIES saved file={} entries={} bytes={} raw_bytes={} ok={} ms={:.1f}",
+             s.path.string(), count, bytes, raw_bytes, written && !ec,
+             Detail::NsSince(begin) / 1e6);
 }
 
 } // namespace Vulkan::LibraryBinaries
