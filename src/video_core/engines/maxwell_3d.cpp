@@ -67,7 +67,7 @@ Maxwell3D::Maxwell3D(MemoryManager& memory_manager_)
     for (size_t i = 0; i < execution_mask.size(); i++)
         execution_mask[i] = IsMethodExecutable(u32(i));
     fast_maxwell3d = !record_write_history &&
-                     !trace_first_method_writes && !VideoCommon::Nx2Profile::Enabled();
+                     !trace_first_method_writes && !VideoCommon::Nx2Profile::GatesFastPaths();
 }
 
 Maxwell3D::~Maxwell3D() = default;
@@ -1824,6 +1824,16 @@ struct Maxwell3D::FrontState {
                method < BindGroupBase + Regs::MaxShaderStage * BindGroupStride &&
                ((method - BindGroupBase) % BindGroupStride) == 0;
     }
+    /// Whether a changed write to `method` ends draw reuse on the back, as ProcessDirtyRegisters
+    /// decides there: rt_control is read from the front's copy only while the front owns it.
+    bool BreaksFastDraw(u32 method) const noexcept {
+        if (method_flags[method].fast_draw_param) {
+            return false;
+        }
+        constexpr u32 control = MAXWELL3D_REG_INDEX(rt_control);
+        return method_flags[control].back_owned ||
+               !IsUnusedRenderTargetLayers(method, regs[control]);
+    }
     void UpdateFastFlags(u32 method) noexcept {
         auto& f = method_flags[method];
         f.fast_state = !f.executable && !f.back_owned && !f.loop_method &&
@@ -2222,7 +2232,7 @@ void Maxwell3D::FrontWrite(VideoCommon::GpuSplit& split, FrontState& fs, u32 met
     if (fs.state_blocks && fs.skip_same && !fs.verify &&
         (fs.control == Regs::ShadowRamControl::Track ||
          fs.control == Regs::ShadowRamControl::TrackWithFilter) &&
-        !Profile::Enabled() && !VideoCommon::MmeCapture::active) [[likely]] {
+        !Profile::GatesFastPaths() && !VideoCommon::MmeCapture::active) [[likely]] {
         if (flags.fast_state) [[likely]] {
             if (fs.regs[method] == argument && fs.shadow[method] == argument) [[likely]] {
                 return;
@@ -2240,7 +2250,7 @@ void Maxwell3D::FrontWrite(VideoCommon::GpuSplit& split, FrontState& fs, u32 met
             fs.shadow[method] = argument;
             fs.regs[method] = argument;
             split.StateWrite(this, method, argument, {flags.dirty0, flags.dirty1},
-                             !flags.fast_draw_param, fs.draw_pending);
+                             fs.BreaksFastDraw(method), fs.draw_pending);
             fs.sink_pending = false;
             return;
         }
@@ -2304,7 +2314,7 @@ void Maxwell3D::FrontWrite(VideoCommon::GpuSplit& split, FrontState& fs, u32 met
         // written, and replays, which store the shadow RAM's entry, keep their own entries.
         if (fs.state_blocks && !flags.back_owned && fs.control != Regs::ShadowRamControl::Replay) {
             split.StateWrite(this, method, value, {flags.dirty0, flags.dirty1},
-                             !flags.fast_draw_param, fs.draw_pending);
+                             fs.BreaksFastDraw(method), fs.draw_pending);
             fs.sink_pending = false;
             return;
         }
@@ -2621,7 +2631,7 @@ void Maxwell3D::FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& split
             return !fs.verify && fs.state_blocks && fs.skip_same &&
                    (fs.control == Regs::ShadowRamControl::Track ||
                     fs.control == Regs::ShadowRamControl::TrackWithFilter) &&
-                   !VideoCommon::Nx2Profile::Enabled() && !VideoCommon::MmeCapture::active;
+                   !VideoCommon::Nx2Profile::GatesFastPaths() && !VideoCommon::MmeCapture::active;
         };
         bool fast_track = compute_fast_track();
         const auto emit = [&](u32 address, u32 value) {
@@ -2648,7 +2658,7 @@ void Maxwell3D::FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& split
                     fs.shadow[address] = value;
                     fs.regs[address] = value;
                     split.StateWrite(this, address, value, {flags.dirty0, flags.dirty1},
-                                     !flags.fast_draw_param, fs.draw_pending);
+                                     fs.BreaksFastDraw(address), fs.draw_pending);
                     fs.sink_pending = false;
                     return Emit::Accepted;
                 }
@@ -2693,7 +2703,7 @@ void Maxwell3D::FrontRunMacro(Core::System& system, VideoCommon::GpuSplit& split
             fast_access.read_mask = fs.fast_read_mask.data();
             fast_access.regs_limit = Regs::NUM_REGS;
             fast_access.control_method = MAXWELL3D_REG_INDEX(shadow_ram_control);
-            if (!VideoCommon::MmeCapture::active && !VideoCommon::Nx2Profile::Enabled() &&
+            if (!VideoCommon::MmeCapture::active && !VideoCommon::Nx2Profile::GatesFastPaths() &&
                 fs.skip_same && fs.control != Regs::ShadowRamControl::Replay) {
                 fast_access.skip_mask = fs.fast_skip_mask.data();
                 if (fs.control == Regs::ShadowRamControl::Track ||

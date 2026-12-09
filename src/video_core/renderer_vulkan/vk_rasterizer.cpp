@@ -411,6 +411,67 @@ void RecordDispatchBarrier(vk::CommandBuffer cmdbuf) {
                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                            0, READ_BARRIER);
 }
+
+/// EDEN_NX2_OOT_4K_DIAG=1: log why Ocarina's temporal 4K result is or isn't presented.
+bool Oot4kDiag() {
+    static const bool enabled = [] {
+        const char* const value = std::getenv("EDEN_NX2_OOT_4K_DIAG");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled;
+}
+
+/// The game's final pass, which draws the image Ocarina presents (1.1.1; also in the 2.0.0
+/// pipeline caches). EDEN_NX2_OOT_4K_FINAL=<vertex hex>:<fragment hex> adds one more pair, for a
+/// version whose final pass compiles to other programs (EDEN_NX2_OOT_4K_DIAG logs the last
+/// draw into a 2560x1440 target).
+bool IsOcarinaFinalPass(const std::array<u64, 6>& hashes) {
+    constexpr u64 final_vertex = 0x16aff33d999f993fULL;
+    constexpr u64 final_fragment = 0x52402d8e8ab55263ULL;
+    static const std::pair<u64, u64> extra = [] {
+        const char* const value = std::getenv("EDEN_NX2_OOT_4K_FINAL");
+        if (value == nullptr) {
+            return std::pair<u64, u64>{};
+        }
+        char* end = nullptr;
+        const u64 vertex = std::strtoull(value, &end, 16);
+        const u64 fragment = end != nullptr && *end == ':' ? std::strtoull(end + 1, nullptr, 16) : 0;
+        return std::pair{vertex, fragment};
+    }();
+    const auto has = [&hashes](u64 vertex, u64 fragment) {
+        return vertex != 0 && fragment != 0 && hashes[5] == fragment &&
+               std::ranges::find(hashes, vertex) != hashes.end();
+    };
+    return has(final_vertex, final_fragment) || has(extra.first, extra.second);
+}
+
+/// EDEN_NX2_OOT_4K_MATCH: which of the 4K present's checks to loosen, for a diagnosed mismatch
+/// only (each changes what is presented, so prove it with a frame dump or screenshot):
+/// `addr` matches the final pass's target and the presented image by GPU address instead of
+/// VkImage (the texture cache keeping an sRGB and a UNORM image of the same memory), `srgb`
+/// also takes a UNORM final pass target (the presented image stays UNORM: the composite samples
+/// it without sRGB decoding), `frame` takes a present one frame after the upscale (a frame tick
+/// between the game's final pass and the present).
+struct Oot4kMatch {
+    bool addr{};
+    bool srgb{};
+    bool frame{};
+};
+const Oot4kMatch& Oot4kLoosened() {
+    static const Oot4kMatch match = [] {
+        Oot4kMatch result;
+        const char* const value = std::getenv("EDEN_NX2_OOT_4K_MATCH");
+        if (value != nullptr) {
+            const std::string_view list{value};
+            result.addr = list.find("addr") != std::string_view::npos;
+            result.srgb = list.find("srgb") != std::string_view::npos;
+            result.frame = list.find("frame") != std::string_view::npos;
+        }
+        return result;
+    }();
+    return match;
+}
+
 } // Anonymous namespace
 
 /// Reads back the mesh emulation's output for the probe frame and logs how many primitives of
@@ -763,10 +824,20 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
     VideoCommon::GpuSplit::Get().SetRenderFlushHook(
         [](void* argument) { static_cast<Scheduler*>(argument)->FlushDeferred(); }, &scheduler);
     VideoCommon::GpuSplit::Get().SetLendHooks(&LendEnter, &LendLeave, this);
+    // AMD's Windows driver was excluded since the port (41119ac1c0) for the crashes Fritchii saw
+    // on an RX 9070 XT: a vertex bind lost to a new command buffer, and a submit (an ASTC decode)
+    // between a held draw's bind and its recording. Here BufferArena rebinds vertices in a new
+    // command buffer, and Configure hands a draw to GPURender only if no render pass began or
+    // ended (so nothing submitted) since its binding started. EDEN_NX2_RENDER_FOLLOWER_AMD=0
+    // restores the exclusion.
+    const bool follower_amd = [] {
+        const char* const value = std::getenv("EDEN_NX2_RENDER_FOLLOWER_AMD");
+        return value == nullptr || value[0] != '0';
+    }();
     VideoCommon::GpuSplit::Get().ConfigureRenderFollower(
         scheduler.RenderRecordersEnabled(), scheduler.BufferArenaEnabled(),
-        device.GetDriverID() != VK_DRIVER_ID_AMD_PROPRIETARY && !device.IsMoltenVK() &&
-        device.IsHostQueryResetSupported());
+        (follower_amd || device.GetDriverID() != VK_DRIVER_ID_AMD_PROPRIETARY) &&
+            !device.IsMoltenVK() && device.IsHostQueryResetSupported());
     VideoCommon::GpuSplit::Get().WatchRenderLocks({&buffer_cache.mutex, &texture_cache.mutex});
     oot_performance_scale =
         Settings::AppliedOcarinaRenderScale() == Settings::NvidiaDlssQuality::Performance;
@@ -1598,11 +1669,20 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
     const bool verify_kept = verify_views && delta_holds;
     verify_vertex_input = verify_kept;
     // Every draw keeps the uniform buffers no write reached since they were streamed.
-    if (!fast_draw_on && FastDraw::UniformDeltaEnabled()) {
+    // EDEN_NX2_UBO_KEEP_WIDE=1: with full fast draws off and the uniform delta on (draws go
+    // unlent), a lent draw keeps uniforms as TryUnlendDraw does, instead of dropping every keep.
+    static const bool keep_wide = [] {
+        const char* const value = std::getenv("EDEN_NX2_UBO_KEEP_WIDE");
+        return value != nullptr && value[0] == '1';
+    }();
+    const bool uniform_delta = !fast_draw_on && FastDraw::UniformDeltaEnabled();
+    if (uniform_delta) {
         FastDraw::TakeDelta(taken_delta);
     }
-    buffer_cache.BeginGraphicsUniforms(fast_draw_on && !uniform_writes_lost ? &taken_delta
-                                                                            : nullptr);
+    buffer_cache.BeginGraphicsUniforms((fast_draw_on || (keep_wide && uniform_delta)) &&
+                                               !uniform_writes_lost
+                                           ? &taken_delta
+                                           : nullptr);
     uniform_writes_lost = taken_delta_unconsumed = false;
     std::optional<GraphicsPipeline::PreparedBinding> prepared;
     std::optional<GraphicsPipeline::PreparedBinding>* output = nullptr;
@@ -1821,17 +1901,45 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
 }
 
 void RasterizerVulkan::NoteOcarinaDraw(const GraphicsPipeline& pipeline) {
-    constexpr u64 final_vertex = 0x16aff33d999f993fULL;
-    constexpr u64 final_fragment = 0x52402d8e8ab55263ULL;
+    using VideoCore::Surface::PixelFormat;
     const auto& hashes = pipeline.ShaderHashes();
-    if (oot_4k_scene_frame == render_trace_frame && hashes[5] == final_fragment &&
-        std::ranges::find(hashes, final_vertex) != hashes.end()) {
+    const bool final_pass = IsOcarinaFinalPass(hashes);
+    if (Oot4kDiag() && oot_4k_scene_frame) {
+        if (const auto target_id = texture_cache.GetRenderTargets().color_buffer_ids[0]) {
+            const auto& target = texture_cache.GetImageView(target_id);
+            if (target.size.width == 2560 && target.size.height == 1440) {
+                const auto vertex = std::ranges::find_if(hashes.begin(), hashes.end() - 1,
+                                                         [](u64 hash) { return hash != 0; });
+                const Oot4kLastDraw draw{
+                    .frame = render_trace_frame,
+                    .vertex = vertex != hashes.end() - 1 ? *vertex : 0,
+                    .fragment = hashes[5],
+                    .image = target.ImageHandle(),
+                    .gpu_addr = target.gpu_addr,
+                    .format = static_cast<u32>(target.format),
+                    .upscale = oot_4k_upscales,
+                };
+                oot_4k_last_draw = draw;
+                if (final_pass) {
+                    oot_4k_final_draw = draw;
+                }
+            }
+        } else if (final_pass) {
+            oot_4k_final_draw = {.frame = render_trace_frame, .upscale = oot_4k_upscales};
+        }
+    }
+    const bool scene_frame =
+        oot_4k_scene_frame && (*oot_4k_scene_frame == render_trace_frame ||
+                               (Oot4kLoosened().frame && *oot_4k_scene_frame + 1 == render_trace_frame));
+    if (scene_frame && final_pass) {
         const auto target_id = texture_cache.GetRenderTargets().color_buffer_ids[0];
         if (target_id) {
             const auto& target = texture_cache.GetImageView(target_id);
-            if (target.size.width == 2560 && target.size.height == 1440 &&
-                target.format == VideoCore::Surface::PixelFormat::A8B8G8R8_SRGB) {
+            const bool format_ok = target.format == PixelFormat::A8B8G8R8_SRGB ||
+                                   (Oot4kLoosened().srgb && target.format == PixelFormat::A8B8G8R8_UNORM);
+            if (target.size.width == 2560 && target.size.height == 1440 && format_ok) {
                 oot_4k_guest_present = target.ImageHandle();
+                oot_4k_guest_present_addr = target.gpu_addr;
             }
         }
     }
@@ -2071,6 +2179,16 @@ bool RasterizerVulkan::QuerySyncOwed() const {
         return fence_query_owed;
     }
     return query_sync_lent_only || GpuSplit::Get().QuerySyncStopped();
+}
+
+void RasterizerVulkan::FlushDeferredQuerySync() {
+    if (!std::exchange(query_sync_deferred, false)) {
+        return;
+    }
+    // Before the fence or flush: its commit (or a skipped empty fence) finds the values in the
+    // buffers, as when the wait for idle synced them. The post barrier makes them visible.
+    Scheduler::CountWaitForIdle("Deferred Z-pass syncs run", std::source_location::current());
+    query_cache.NotifyWFI();
 }
 
 void RasterizerVulkan::NoteSyncLent() {
@@ -2830,6 +2948,46 @@ void RasterizerVulkan::DrawIndirect() {
         }
     }, true);
     buffer_cache.SetDrawIndirect(nullptr);
+}
+
+VideoCommon::OotNetwork::TemporalSkipState* RasterizerVulkan::OotTemporalNetworkSkip() {
+    // EDEN_NX2_OOT_FSR_SKIP_NETWORK=1: the network's passes feed only the output pass, which the
+    // temporal upscaler replaces with its own result from the scene, depth and camera. Only while
+    // it really produces frames, and never while a frame dump captures (that disables the
+    // replacement, so the game's output pass needs the network). Called only where GPURender's
+    // state is owned: ShaderCache::KnownComputeShaderChecks lends these passes.
+    if (!VideoCommon::OotNetwork::TemporalSkipEnabled()) {
+        return nullptr;
+    }
+    const bool failed = oot_live_dlss && oot_live_dlss->EvaluationFailed();
+    if (frame_dump.Capturing() ||
+        !VideoCommon::OotNetwork::UpscaleRanRecently(OcarinaTemporalEnabled(),
+                                                     oot_live_dlss != nullptr, failed,
+                                                     oot_dlss_frame.value_or(0),
+                                                     render_trace_frame)) {
+        oot_temporal_skip.skipping.store(false, std::memory_order_relaxed);
+        return nullptr;
+    }
+    return &oot_temporal_skip;
+}
+
+void RasterizerVulkan::NoteOcarinaOutputPass(bool replaced) {
+    auto& skip = oot_temporal_skip;
+    if (replaced) {
+        skip.replaced.fetch_add(1, std::memory_order_relaxed);
+        skip.declined.store(false, std::memory_order_relaxed);
+        return;
+    }
+    skip.declined.store(true, std::memory_order_relaxed);
+    if (skip.skipping.exchange(false, std::memory_order_relaxed)) {
+        // The game's output pass reads this frame's network result, which was not computed: a
+        // wrong frame. The next prepass runs the network again (declined).
+        ++oot_temporal_skip_wrong;
+        LOG_WARNING(Render_Vulkan,
+                    "Ocarina of Time: the game's output pass ran on a skipped network, frame {} "
+                    "({} so far)",
+                    render_trace_frame, oot_temporal_skip_wrong);
+    }
 }
 
 VideoCommon::OotNetwork::BypassState* RasterizerVulkan::OotNetworkBypass() {
@@ -3870,12 +4028,15 @@ void RasterizerVulkan::DispatchCompute() {
     };
     const auto indirect_address = kepler_compute->GetIndirectComputeAddress();
     const auto list_slot = kepler_compute->GetIndirectListSlot();
-    const bool can_replace =
+    const bool upscale_pass =
         OcarinaTemporalEnabled() &&
         VideoCommon::FindOcarinaUpscalePass(native_key, pipeline->ShaderHash()) !=
-            VideoCommon::OcarinaUpscalePass::None &&
-        pipeline->CanReplaceOcarinaUpscale() && !indirect_address && !list_slot &&
-        !frame_dump.Capturing();
+            VideoCommon::OcarinaUpscalePass::None;
+    const bool can_replace = upscale_pass && pipeline->CanReplaceOcarinaUpscale() &&
+                             !indirect_address && !list_slot && !frame_dump.Capturing();
+    if (upscale_pass && !can_replace) {
+        NoteOcarinaOutputPass(false);
+    }
     // Until a dispatch overwrites the scene, each direct one binds only after the effects are
     // marked. The indirect path records its bind at once.
     const bool marking_effects = oot_effects_frame == render_trace_frame &&
@@ -4043,6 +4204,9 @@ void RasterizerVulkan::DispatchCompute() {
         can_replace && !byte_addressed_shadow && TryOcarinaUpscale(*pipeline, native_key, true)
             ? oot_live_dlss.get()
             : nullptr;
+    if (can_replace) {
+        NoteOcarinaOutputPass(replacement != nullptr);
+    }
     if (!replacement) {
         scheduler.TraceComputePipeline(pipeline->ShaderHash());
     }
@@ -5322,6 +5486,7 @@ void RasterizerVulkan::SignalFence(std::function<void()>&& func) {
         NoteSyncLent();
     }
     RENDER_LEND(SignalFence(std::move(func)))
+    FlushDeferredQuerySync();
     VideoCommon::Nx2FastDraw::NoteSync();
     fence_manager.SignalFence(std::move(func));
 }
@@ -5343,6 +5508,7 @@ void RasterizerVulkan::SignalSyncPoint(u32 value) {
         NoteSyncLent();
     }
     RENDER_LEND(SignalSyncPoint(value))
+    FlushDeferredQuerySync();
     VideoCommon::Nx2FastDraw::NoteSync();
     fence_manager.SignalSyncPoint(value);
 }
@@ -5358,6 +5524,7 @@ void RasterizerVulkan::SignalReference() {
         NoteSyncLent();
     }
     RENDER_LEND(SignalReference())
+    FlushDeferredQuerySync();
     VideoCommon::Nx2FastDraw::NoteSync();
     fence_manager.SignalReference();
 }
@@ -5378,6 +5545,9 @@ void RasterizerVulkan::ReleaseFences(bool force) {
         NoteSyncLent();
     }
     RENDER_LEND(ReleaseFences(force))
+    if (force) {
+        FlushDeferredQuerySync();
+    }
     fence_manager.WaitPendingFences(force);
 }
 
@@ -5408,6 +5578,7 @@ void RasterizerVulkan::FlushQueryResults(DAddr addr, u64 size) {
         return;
     }
     RENDER_LEND(FlushQueryResults(addr, size))
+    FlushDeferredQuerySync();
     if (addr == 0 || size == 0 || !query_cache.SemiFlushRegion(addr, size)) {
         return;
     }
@@ -5485,10 +5656,62 @@ void RasterizerVulkan::WaitForIdle() {
     }
 
     const bool molten_defer = device.IsMoltenVK() && scheduler.IsRenderPassActive();
-    const bool synced_queries = query_cache.NotifyWFI(!molten_defer);
+    // EDEN_NX2_QUERY_SYNC_DEFER=1: when Z-pass report values are the only syncs pending and a
+    // render pass is active, they stay pending instead of ending the pass here: the next wait for
+    // idle outside a pass, any other sync (payloads, transform feedback) a later wait runs, the
+    // next fence, sync point, reference or forced release, and a query results flush for the CPU
+    // write them (FlushDeferredQuerySync), all in report order. A shader or copy that reads a
+    // report's memory in between reads the earlier value: frame dumps must prove the image.
+    static const bool query_defer = [] {
+        const char* const value = std::getenv("EDEN_NX2_QUERY_SYNC_DEFER");
+        return value != nullptr && value[0] == '1';
+    }();
+    bool synced_queries = false;
+    if (query_defer && !molten_defer && !VideoCommon::GpuSplit::QuerySyncEnabled() &&
+        scheduler.IsRenderPassActive() &&
+        query_cache.PendingSyncOnlyIn(VideoCommon::QueryType::ZPassPixelCount64)) {
+        if (!query_sync_deferred) {
+            Scheduler::CountWaitForIdle("Z-pass syncs left to a later sync point",
+                                        std::source_location::current());
+        }
+        query_sync_deferred = true;
+    } else {
+        synced_queries = query_cache.NotifyWFI(!molten_defer);
+        if (synced_queries) {
+            query_sync_deferred = false;
+        }
+    }
 
     if (molten_defer) {
         scheduler.DeferFragmentBarrier();
+        fence_manager.SignalOrdering();
+        return;
+    }
+    // EDEN_NX2_WFI_DEFER=1: the wait ends the pass only once something needs it to. The draws
+    // of a pass with no stores and no transform feedback wrote nothing but its attachments, which
+    // the wait's barrier does not cover (its stages leave out pixel operations): a later draw of
+    // the pass orders against them by rasterization order, or ends the pass when it samples them,
+    // writes buffers or images, or captures transform feedback. The pass end records the barrier,
+    // in front of everything recorded outside the pass after the wait, as before.
+    static const bool wfi_defer = [] {
+        const char* const value = std::getenv("EDEN_NX2_WFI_DEFER");
+        return value != nullptr && value[0] == '1';
+    }();
+    if (wfi_defer && !synced_queries && scheduler.IsRenderPassActive() &&
+        !scheduler.RenderPassHasStores() && !scheduler.RenderPassUsedTransformFeedback()) {
+        scheduler.DeferWaitForIdle(flags);
+        fence_manager.SignalOrdering();
+        return;
+    }
+    // EDEN_NX2_WFI_REPEAT=1: nothing reached the command stream since the last wait's barrier,
+    // so this one would order nothing new.
+    static const bool wfi_repeat = [] {
+        const char* const value = std::getenv("EDEN_NX2_WFI_REPEAT");
+        return value != nullptr && value[0] == '1';
+    }();
+    if (wfi_repeat && !synced_queries && scheduler.FullBarrierCurrent()) {
+        Scheduler::CountWaitForIdle("Waits for idle with nothing new to order",
+                                    std::source_location::current());
         fence_manager.SignalOrdering();
         return;
     }
@@ -5506,6 +5729,7 @@ void RasterizerVulkan::WaitForIdle() {
         };
         cmdbuf.PipelineBarrier(flags, dst_stage, 0, WFI_BARRIER);
     });
+    scheduler.NoteFullBarrier();
     fence_manager.SignalOrdering();
 }
 
@@ -6148,6 +6372,8 @@ bool RasterizerVulkan::TryOcarinaUpscale(const ComputePipeline& pipeline, u64 na
             oot_live_dlss->SaveSceneReference(scene_reference);
             oot_4k_scene_frame = render_trace_frame;
             oot_4k_guest_present = VK_NULL_HANDLE;
+            oot_4k_guest_present_addr = 0;
+            ++oot_4k_upscales;
         }
         oot_dlss_frame = render_trace_frame;
         // AMD's jitter phase count for FSR: 8 * (output / render width)^2, so 18 for 1440p -> 4K
@@ -6389,6 +6615,10 @@ bool RasterizerVulkan::AccelerateConditionalRendering() {
     }
     RENDER_LEND_RESULT(AccelerateConditionalRendering())
     gpu_memory->FlushCaching();
+    // EDEN_NX2_QUERY_SYNC_DEFER: the condition may be resolved from the report's memory in the
+    // buffer cache (HostConditionalRenderingCompareBCImpl), which a deferred Z-pass sync has not
+    // written yet
+    FlushDeferredQuerySync();
     return query_cache.AccelerateHostConditionalRendering();
 }
 
@@ -6641,8 +6871,39 @@ std::optional<FramebufferTextureInfo> RasterizerVulkan::AccelerateDisplay(
     info.scaled_width = scaled ? resolution.ScaleUp(info.width) : info.width;
     info.scaled_height = scaled ? resolution.ScaleUp(info.height) : info.height;
     info.anti_aliased = oot_dlss_frame == render_trace_frame && !oot_live_dlss->EvaluationFailed();
-    if (oot_4k_scene_frame == render_trace_frame && info.image &&
-        info.image == oot_4k_guest_present && info.image_view &&
+    if (Oot4kDiag() && oot_live_dlss && oot_dlss_frame && render_trace_frame - *oot_dlss_frame < 4) {
+        // Why the temporal upscaler's 4K result is (not) presented: every condition below.
+        static u64 diag_count{};
+        if (diag_count++ % 120 == 0) {
+            LOG_INFO(Render_Vulkan,
+                     "Ocarina 4K present check frame={} scene_frame={} dlss_frame={} "
+                     "guest_present={} present_image_match={} size={}x{} scaled={} format={} "
+                     "eval_failed={} dumping={} present_addr={:#x} upscales={} | last_1440p_draw: "
+                     "frame={} vs={:016x} fs={:016x} image_match={} addr={:#x} format={} "
+                     "upscale={} | final_pass_draw: frame={} image_match={} addr={:#x} format={} "
+                     "upscale={}",
+                     render_trace_frame,
+                     oot_4k_scene_frame ? static_cast<s64>(*oot_4k_scene_frame) : -1,
+                     *oot_dlss_frame, oot_4k_guest_present != VK_NULL_HANDLE,
+                     info.image == oot_4k_guest_present, info.width, info.height, scaled,
+                     static_cast<u32>(image_view->format), oot_live_dlss->EvaluationFailed(),
+                     frame_dump.Capturing(), image_view->gpu_addr, oot_4k_upscales,
+                     oot_4k_last_draw.frame, oot_4k_last_draw.vertex, oot_4k_last_draw.fragment,
+                     oot_4k_last_draw.image == info.image, oot_4k_last_draw.gpu_addr,
+                     oot_4k_last_draw.format, oot_4k_last_draw.upscale, oot_4k_final_draw.frame,
+                     oot_4k_final_draw.image == info.image, oot_4k_final_draw.gpu_addr,
+                     oot_4k_final_draw.format, oot_4k_final_draw.upscale);
+        }
+    }
+    const bool oot_4k_frame =
+        oot_4k_scene_frame && (*oot_4k_scene_frame == render_trace_frame ||
+                               (Oot4kLoosened().frame && *oot_4k_scene_frame + 1 == render_trace_frame));
+    const bool oot_4k_image =
+        info.image == oot_4k_guest_present ||
+        (Oot4kLoosened().addr && oot_4k_guest_present_addr != 0 &&
+         image_view->gpu_addr == oot_4k_guest_present_addr);
+    if (oot_4k_frame && info.image && oot_4k_guest_present != VK_NULL_HANDLE && oot_4k_image &&
+        info.image_view &&
         info.width == 2560 && info.height == 1440 && !scaled &&
         image_view->format == VideoCore::Surface::PixelFormat::A8B8G8R8_UNORM &&
         !oot_live_dlss->EvaluationFailed() && !frame_dump.Capturing()) {
@@ -6897,9 +7158,18 @@ void RasterizerVulkan::UpdateDynamicStates(const GraphicsPipeline* pipeline) {
         !device.IsExtExtendedDynamicState3BlendingSupported() ||
         (pipeline ? pipeline->ColorOutputMask() : ~0U) == last_color_output_mask;
     const auto driver_id = device.GetDriverID();
+    // The AMD logic op workaround below clears logic_op.enable when a vertex attribute is float.
+    // Its inputs are logic_op.enable and the vertex formats; a write to either raises
+    // LogicOpEnable, VertexInput or VertexAttributeN, all in dynamic_state_mask, and only the
+    // full pass clears them. With those flags clean the workaround gives what it gave on the
+    // last full pass, so EDEN_NX2_AMD_DYNAMIC_FAST=1 lets AMD skip the pass as elsewhere.
+    static const bool amd_dynamic_fast = [] {
+        const char* const value = std::getenv("EDEN_NX2_AMD_DYNAMIC_FAST");
+        return value != nullptr && value[0] == '1';
+    }();
     const bool amd_logic_op =
-        driver_id == VkDriverIdKHR::VK_DRIVER_ID_AMD_OPEN_SOURCE ||
-        driver_id == VkDriverIdKHR::VK_DRIVER_ID_AMD_PROPRIETARY;
+        !amd_dynamic_fast && (driver_id == VkDriverIdKHR::VK_DRIVER_ID_AMD_OPEN_SOURCE ||
+                              driver_id == VkDriverIdKHR::VK_DRIVER_ID_AMD_PROPRIETARY);
     if (!emulated_mesh && !topology_changed && !far_plane && !state_tracker.StencilReset() &&
         device.IsExtExtendedDynamicStateSupported() && blending_clean && !amd_logic_op &&
         (flags & dynamic_state_mask).none()) [[likely]] {

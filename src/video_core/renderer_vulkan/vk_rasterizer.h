@@ -192,6 +192,7 @@ public:
                                    std::array<f32, 2> motion_scale, bool use_history,
                                    std::optional<std::array<u32, 2>> render_region) override;
     VideoCommon::OotNetwork::BypassState* OotNetworkBypass() override;
+    VideoCommon::OotNetwork::TemporalSkipState* OotTemporalNetworkSkip() override;
     Tegra::Engines::AccelerateDMAInterface& AccessAccelerateDMA() override;
     void AccelerateInlineToMemory(GPUVAddr address, size_t copy_size,
                                   std::span<const u8> memory) override;
@@ -260,6 +261,8 @@ private:
     void PostCheckedFence(VideoCommon::GpuSplit::PostedOp kind, Op&& op);
     /// The back: a report since the last lent fence owes the query sync (PostFence).
     bool fence_query_owed{};
+    /// EDEN_NX2_QUERY_SYNC_DEFER: a wait for idle left Z-pass value syncs pending.
+    bool query_sync_deferred{};
     /// The back (EDEN_NX2_RENDER_PAYLOAD_E): the host syncs of the payload releases it wrote, in
     /// stream order, until a lent call hands them to the query cache (LendEnter).
     struct PayloadSync {
@@ -288,6 +291,8 @@ private:
     [[nodiscard]] bool QuerySyncOwed() const;
     /// The back, lending a fence: GPURender syncs everything pending there.
     void NoteSyncLent();
+    /// Runs the Z-pass value syncs a wait for idle left pending (EDEN_NX2_QUERY_SYNC_DEFER).
+    void FlushDeferredQuerySync();
     /// EDEN_NX2_RENDER_POST_FENCE_REPORT: posts a fence-flagged payload report as a fence, its
     /// value's host sync before it. False when it has to be lent.
     bool PostFenceReport(GPUVAddr gpu_addr, VideoCommon::QueryPropertiesFlags flags, u32 payload,
@@ -397,6 +402,9 @@ private:
     /// FSR with the frame.
     void UpdateOcarinaJitter();
     bool TryOcarinaUpscale(const ComputePipeline& pipeline, u64 native_key, bool replace);
+    /// EDEN_NX2_OOT_FSR_SKIP_NETWORK: an output pass the temporal upscaler could take ran, replaced
+    /// or not.
+    void NoteOcarinaOutputPass(bool replaced);
     void ReadOcarinaActor(struct OcarinaActorMesh& mesh);
     /// Records the uniform and storage buffers of the current draw or dispatch for the frame dump.
     bool FrameDumpBuffers(bool compute, std::span<const u64> shader_hashes);
@@ -483,6 +491,21 @@ private:
     u32 oot_jitter_phases{8}; ///< Halton sequence length for the last FSR frame's scale
     std::optional<u64> oot_4k_scene_frame;
     VkImage oot_4k_guest_present{};
+    GPUVAddr oot_4k_guest_present_addr{};
+    /// EDEN_NX2_OOT_4K_DIAG=1: the last draw into a 2560x1440 target, and the last of the final
+    /// pass, since a 4K scene frame.
+    struct Oot4kLastDraw {
+        u64 frame{};
+        u64 vertex{};
+        u64 fragment{};
+        VkImage image{};
+        GPUVAddr gpu_addr{};
+        u32 format{};
+        u64 upscale{}; ///< oot_4k_upscales at the draw
+    };
+    u64 oot_4k_upscales{}; ///< 4K temporal upscales recorded
+    Oot4kLastDraw oot_4k_last_draw;
+    Oot4kLastDraw oot_4k_final_draw;
     std::optional<u64> oot_effects_frame;
     GPUVAddr oot_effects_address{};
     VideoCommon::ImageViewId oot_effects_view{};
@@ -541,6 +564,8 @@ private:
     const Tegra::Engines::Maxwell3D* last_repack_engine{};
     bool RunDrawDebugHooks(bool is_indexed);
     VideoCommon::OotNetwork::BypassState oot_network_bypass;
+    VideoCommon::OotNetwork::TemporalSkipState oot_temporal_skip;
+    u64 oot_temporal_skip_wrong{}; ///< frames whose output pass ran natively on a skipped network
     /// Mesh emulation diagnostics with a task program: one draw's distribution arguments.
     struct {
         std::span<const u8> args;

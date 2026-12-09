@@ -406,6 +406,27 @@ template <class Runtime>
                              stage, index, device_addr, size);
 }
 
+/// FNV-1a of a uniform range's bytes: EDEN_NX2_UBO_KEEP_VERIFY's check of a keep way.
+[[nodiscard]] inline u64 KeptBytesHash(const u8* bytes, u32 size) noexcept {
+    u64 hash = 0xcbf29ce484222325ULL;
+    for (u32 i = 0; i < size; ++i) {
+        hash = (hash ^ bytes[i]) * 0x100000001b3ULL;
+    }
+    return hash;
+}
+
+/// The bytes guest memory holds at a range (a pointer to them, or to `scratch` they were read to).
+template <class DeviceMemory, size_t N>
+[[nodiscard]] const u8* GuestUniformBytes(DeviceMemory& device_memory, u64 device_addr, u32 size,
+                                          std::array<u8, N>& scratch) {
+    if (const u8* const direct =
+            uniform_reuse_detail::DirectUniformPointer(device_memory, device_addr, size)) {
+        return direct;
+    }
+    device_memory.ReadBlockUnsafe(device_addr, scratch.data(), size);
+    return scratch.data();
+}
+
 /// EDEN_NX2_UBO_KEEP_VERIFY: whether guest memory still holds the bytes the slot's last
 /// bind read from the range RebindKeptUniform would reuse, with `verify_keeps` enabled.
 template <class Runtime, class DeviceMemory>

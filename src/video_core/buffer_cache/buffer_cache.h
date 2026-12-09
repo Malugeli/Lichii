@@ -159,13 +159,17 @@ void BufferCache<P>::TickFrame() {
     }
     if (frame_tick % 600 == 0) {
         UniformKeep& keep = uniform_keep;
+        UniformKeepWays& ways = uniform_keep_ways;
         if (Nx2Profile::Enabled() || ubo_keep_verify) {
             LOG_INFO(HW_GPU,
                      "Uniform keeps in 600 frames: {} kept, {} streamed, {} verified, {} verify "
-                     "mismatches",
-                     keep.kept, keep.streamed_binds, keep.verified, keep.mismatches);
+                     "mismatches; ways (EDEN_NX2_UBO_KEEP_WAYS): {} kept, {} saved, {} verified, "
+                     "{} verify mismatches",
+                     keep.kept, keep.streamed_binds, keep.verified, keep.mismatches, ways.kept,
+                     ways.saved, ways.verified, ways.mismatches);
         }
         keep.kept = keep.streamed_binds = keep.verified = keep.mismatches = 0;
+        ways.kept = ways.saved = ways.verified = ways.mismatches = 0;
     }
     if (frame_tick % 600 == 0 && !uploaded_buffer_ranges.empty()) {
         for (const auto& [address, size] : uploaded_buffer_ranges) {
@@ -200,6 +204,7 @@ void BufferCache<P>::TickFrame() {
     const u32 new_skip_cache_size = skip_preferred ? DEFAULT_SKIP_CACHE_SIZE : 0;
     if (new_skip_cache_size < channel_state->uniform_buffer_skip_cache_size) {
         uniform_keep.clean = {};
+        DropKeepWays();
     }
     channel_state->uniform_buffer_skip_cache_size = new_skip_cache_size;
 
@@ -2328,9 +2333,23 @@ void BufferCache<P>::BeginGraphicsUniforms(const Nx2FastDraw::Delta* delta) {
     keep.host_serial = host_serial;
     if (!known) {
         keep.clean = {};
+        DropKeepWays();
     }
     if (known) {
         const bool has_writes = delta->num_device_writes != 0;
+        if (UniformKeepWaysEnabled()) {
+            // A kept slot the delta binds again keeps its range and allocation in a way, unless
+            // the delta's writes reach it (dropped below with the other ways they reach).
+            for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
+                const u32 rebound = keep.clean[stage] & delta->binds[stage];
+                for (u32 mask = rebound; mask != 0; mask &= mask - 1) {
+                    SaveKeepWay(stage, static_cast<u32>(std::countr_zero(mask)));
+                }
+            }
+            for (u32 write = 0; has_writes && write < delta->num_device_writes; ++write) {
+                DropKeepWays(delta->device_begin[write], delta->device_end[write]);
+            }
+        }
         for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
             u32 clean = keep.clean[stage] & ~delta->binds[stage];
             if (clean != 0 && has_writes) {
@@ -3236,6 +3255,7 @@ void BufferCache<P>::BindHostGraphicsUniformBuffer(size_t stage, u32 index, u32 
     const bool native_bank = shader_size == 0x10000 && has_host_buffer && size != 0 &&
                              gpu_memory != nullptr && gpu_memory->UsesNativeTiling();
     bool verify_kept = false;
+    const bool keep_ways = UniformKeepWaysEnabled() && !native_bank;
     if constexpr (!IS_OPENGL && VideoCommon::StreamUniformReusable<Runtime>) {
         // Unnoticed writes would reach a kept bank too: those stream as before.
         // A range with GPU-written list words owed in it streams: they go over the stream
@@ -3264,6 +3284,38 @@ void BufferCache<P>::BindHostGraphicsUniformBuffer(size_t stage, u32 index, u32 
                 channel_state->fast_bound_uniform_buffers[stage] |= 1u << binding_index;
                 channel_state->uniform_buffer_binding_sizes[stage][binding_index] = size;
                 ++uniform_keep.kept;
+                return;
+            }
+        }
+        if (keep_ways && uniform_keep_ways.valid[stage][index] != 0 &&
+            !Nx2Owes(device_addr, size)) {
+            UniformKeepWays& w = uniform_keep_ways;
+            const u64 tick = runtime.CurrentTick();
+            for (u32 ways = w.valid[stage][index]; ways != 0; ways &= ways - 1) {
+                const u32 way = static_cast<u32>(std::countr_zero(ways));
+                const KeepWay& entry = w.ways[stage][index][way];
+                if (entry.addr != device_addr || entry.size < size || entry.tick != tick) {
+                    continue;
+                }
+                if (ubo_keep_verify) {
+                    ++w.verified;
+                    auto& scratch = ActiveUniformReuse().scratch;
+                    const u8* const bytes =
+                        VideoCommon::GuestUniformBytes(device_memory, device_addr, entry.size,
+                                                       scratch);
+                    if (VideoCommon::KeptBytesHash(bytes, entry.size) != entry.hash &&
+                        w.mismatches++ < 16) {
+                        LOG_ERROR(HW_GPU,
+                                  "Uniform keep way verify: stage {} slot {} at {:#x}+{:#x} "
+                                  "changed since it was streamed",
+                                  stage, index, device_addr, entry.size);
+                    }
+                    break;
+                }
+                runtime.RebindStreamUniform(entry.ref, size);
+                channel_state->fast_bound_uniform_buffers[stage] |= 1u << binding_index;
+                channel_state->uniform_buffer_binding_sizes[stage][binding_index] = size;
+                ++w.kept;
                 return;
             }
         }
@@ -4873,6 +4925,7 @@ bool BufferCache<P>::UploadModifiedMemory(Buffer& buffer, DAddr device_addr, u32
         if (cleared_untracked) {
             const DAddr page_begin = Common::AlignDown(device_addr, DEVICE_PAGESIZE);
             const DAddr page_end = Common::AlignUp(device_addr + size, DEVICE_PAGESIZE);
+            DropKeepWays(page_begin, page_end);
             for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
                 u32 clean = uniform_keep.clean[stage];
                 for (u32 mask = clean; mask != 0; mask &= mask - 1) {

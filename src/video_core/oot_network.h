@@ -5,6 +5,7 @@
 
 #include <array>
 #include <atomic>
+#include <cstdlib>
 #include <mutex>
 
 #include "common/common_types.h"
@@ -106,6 +107,35 @@ constexpr bool IsTonemapCandidate(u64 address, u32 width, u32 height, u32 input_
 /// This program feeds only the bypassed network. Do not skip it outside its prepass window.
 inline bool ShouldSkipUnusedDispatch(u64 native_key, bool output_replaced, bool output_pending) {
     return native_key == UnusedDispatchProgramKey && output_replaced && output_pending;
+}
+
+/// EDEN_NX2_OOT_FSR_SKIP_NETWORK=1: while the temporal upscaler (FSR or DLSS) replaces the output
+/// pass, the passes that only feed that output pass (prepass, unused dispatch, network) are
+/// skipped. Owned by the rasterizer; the network's passes run on more than one compute engine.
+struct TemporalSkipState {
+    std::atomic<u64> replaced{};      ///< output passes the temporal upscaler replaced
+    std::atomic<bool> declined{};     ///< the latest output pass it was offered, it declined
+    std::atomic<bool> skipping{};     ///< this frame's network passes are skipped
+    std::atomic<u64> replaced_at_skip{}; ///< `replaced` when the prepass was skipped
+    std::atomic<u64> skipped{};       ///< prepasses skipped
+    std::atomic<u64> unfollowed{};    ///< skips no replaced output pass followed (must stay 0)
+};
+
+/// EDEN_NX2_OOT_FSR_SKIP_NETWORK=1 (TemporalSkipState)
+inline bool TemporalSkipEnabled() {
+    static const bool enabled = [] {
+        const char* const value = std::getenv("EDEN_NX2_OOT_FSR_SKIP_NETWORK");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled;
+}
+
+/// At the prepass: skip this frame's network when the latest output pass was replaced and the
+/// previous skip, if any, was followed by a replaced output pass.
+[[nodiscard]] constexpr bool SkipNetworkForTemporal(u64 replaced, bool declined, bool skipped_before,
+                                                    u64 replaced_at_skip) noexcept {
+    const bool followed = !skipped_before || replaced != replaced_at_skip;
+    return replaced != 0 && !declined && followed;
 }
 
 inline bool BypassEnabled(u64 program_id) {

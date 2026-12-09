@@ -404,6 +404,9 @@ public:
         return writes_storage;
     }
 
+    /// Whether this draw must end a pass with a deferred wait for idle (EDEN_NX2_WFI_DEFER).
+    [[nodiscard]] bool BreaksDeferredWaitForIdle() const;
+
     /// Writes storage images or image buffers (their images are marked modified when resolved).
     [[nodiscard]] bool WritesImages() const noexcept {
         return writes_images;

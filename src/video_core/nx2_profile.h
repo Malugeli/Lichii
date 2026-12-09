@@ -156,6 +156,23 @@ inline bool Enabled() {
     return g_enabled;
 }
 
+/// EDEN_NX2_PROFILE_FAST=1: the profile keeps the fast method paths (fast_maxwell3d, the front's
+/// state blocks and constant buffer coalescing), which it otherwise turns off for their zones.
+/// The zones then miss the method writes the fast paths take (they count as "other"), but the
+/// back's busy time and per-draw zones are those of an unprofiled run.
+inline bool KeepsFastPaths() {
+    static const bool keeps = [] {
+        const char* const value = std::getenv("EDEN_NX2_PROFILE_FAST");
+        return value != nullptr && value[0] == '1';
+    }();
+    return keeps;
+}
+
+/// Whether the profile turns the fast method paths off.
+inline bool GatesFastPaths() {
+    return g_enabled && !KeepsFastPaths();
+}
+
 // Nanoseconds; from the host's own counter where the wall clock reads it directly (the zones
 // run ~150,000 times a second, and QueryPerformanceCounter cost ~5% of the GPU thread).
 inline u64 Now() {

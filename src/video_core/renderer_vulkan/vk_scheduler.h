@@ -18,6 +18,7 @@
 #include <utility>
 #include <queue>
 #include <source_location>
+#include <string_view>
 #include <span>
 #include <vector>
 
@@ -174,6 +175,45 @@ public:
         JoinRecorders();
         return fragment_barrier.Pending();
     }
+
+    /// EDEN_NX2_WFI_DEFER=1: a wait for idle in a render pass whose draws wrote only attachments
+    /// (no stores, no transform feedback) and with no query sync owed keeps the pass open. The
+    /// pass end records the wait's barrier (`src_stages` to all commands), so everything recorded
+    /// outside the pass is ordered as before. Inside it, a draw that samples a render target,
+    /// writes buffers or images, or captures transform feedback ends the pass first
+    /// (GraphicsPipeline: HasFragmentBarrier, BreaksDeferredWaitForIdle).
+    void DeferWaitForIdle(VkPipelineStageFlags src_stages,
+                          std::source_location location = std::source_location::current());
+
+    /// Whether a deferred wait for idle waits for the active pass to end.
+    bool HasDeferredWaitForIdle() const {
+        JoinRecorders();
+        return deferred_wfi_stages != 0;
+    }
+
+    /// Whether a draw of the active pass captured transform feedback.
+    bool RenderPassUsedTransformFeedback() const {
+        JoinRecorders();
+        return render_pass_used_xfb;
+    }
+
+    /// EDEN_NX2_WFI_REPEAT=1: whether nothing reached the command stream since the last full
+    /// wait-for-idle barrier (NoteFullBarrier), so another one would order nothing new.
+    bool FullBarrierCurrent() const {
+        JoinRecorders();
+        return full_barrier_serial == record_serial && !uploads_pending &&
+               deferred_clear.framebuffer == nullptr && state.renderpass == VK_NULL_HANDLE &&
+               deferred_wfi_stages == 0;
+    }
+
+    /// Call right after recording a full wait-for-idle barrier.
+    void NoteFullBarrier() {
+        JoinRecorders();
+        full_barrier_serial = record_serial;
+    }
+
+    /// Counts a wait for idle whose barrier was skipped or left to the pass end (GPU profile).
+    static void CountWaitForIdle(std::string_view kind, std::source_location location);
 
     void NoteRenderPassStores() {
         JoinRecorders();
@@ -804,6 +844,10 @@ private:
     bool render_pass_has_stores{};
     bool render_pass_used_xfb{};
     bool compute_writes_pending{};
+    /// Source stages of a wait for idle left to the active pass's end (EDEN_NX2_WFI_DEFER).
+    VkPipelineStageFlags deferred_wfi_stages{};
+    /// record_serial right after the last full wait-for-idle barrier (EDEN_NX2_WFI_REPEAT).
+    u64 full_barrier_serial{~u64{0}};
     bool graphics_pipeline_missing{};
     u64 render_pass_serial{};
     std::unique_ptr<CommandPool> command_pool;

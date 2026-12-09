@@ -209,6 +209,8 @@ public:
     bool HasPendingFenceWork() const;
     /// Whether a streamer has values NotifyWFI would sync.
     bool HasPendingSync() const;
+    /// Whether `type`'s streamer has values NotifyWFI would sync and no other streamer has.
+    bool PendingSyncOnlyIn(QueryType type) const;
 
     bool ShouldWaitAsyncFlushes();
 

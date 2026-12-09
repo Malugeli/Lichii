@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <cstdlib>
 #include <cstring>
 #include <utility>
 
@@ -249,6 +250,19 @@ void Nx2ListSlots::RecordCopies(VkBuffer src, VkBuffer dst, std::span<const VkBu
         // The same barriers around the copy (BufferArena::Exec).
         arena.OutsideRenderPass();
         arena.Copy(src, dst, regions, BufferArena::CopyMode::Plain, true);
+        return;
+    }
+    // EDEN_NX2_LIST_COPY_BATCH=1: the copy joins the in-order upload batch (Scheduler::
+    // RecordUpload), whose barriers before and after are these, shared with the uploads and
+    // copies next to it; UploadBatch::CanAdd keeps a copy that reads or overwrites what one in
+    // the batch writes for the next batch. Native240 recorded ~56 a frame, each with its own two.
+    static const bool batch = [] {
+        const char* const value = std::getenv("EDEN_NX2_LIST_COPY_BATCH");
+        return value != nullptr && value[0] == '1';
+    }();
+    if (batch) {
+        scheduler.RequestOutsideRenderPassOperationContext();
+        scheduler.RecordUpload(src, dst, regions);
         return;
     }
     static constexpr VkMemoryBarrier READ_BARRIER{

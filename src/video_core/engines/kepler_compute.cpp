@@ -1258,6 +1258,40 @@ bool KeplerCompute::BypassOotBaseNetwork() {
 /// base game. The update's network passes may be skipped after a successful replacement.
 bool KeplerCompute::BypassOotNetwork(u64 program_id, u64 native_key) {
     using namespace VideoCommon::OotNetwork;
+    if (program_id == ProgramId &&
+        (native_key == PrepassProgramKey || native_key == UnusedDispatchProgramKey ||
+         native_key == NetworkProgramKey)) {
+        // EDEN_NX2_OOT_FSR_SKIP_NETWORK: their only reader, the output pass, is replaced by the
+        // temporal upscaler, which reads the scene, not their results. Decided at the prepass
+        // from the latest output pass; a skip no replaced output pass followed brings the
+        // network back at the next prepass.
+        if (auto* const skip = rasterizer->OotTemporalNetworkSkip()) {
+            if (native_key == PrepassProgramKey) {
+                const bool skipped_before = skip->skipping.load(std::memory_order_relaxed);
+                const u64 replaced = skip->replaced.load(std::memory_order_relaxed);
+                const u64 at_skip = skip->replaced_at_skip.load(std::memory_order_relaxed);
+                if (skipped_before && replaced == at_skip) {
+                    skip->unfollowed.fetch_add(1, std::memory_order_relaxed);
+                }
+                const bool now = SkipNetworkForTemporal(
+                    replaced, skip->declined.load(std::memory_order_relaxed), skipped_before,
+                    at_skip);
+                skip->skipping.store(now, std::memory_order_relaxed);
+                skip->replaced_at_skip.store(replaced, std::memory_order_relaxed);
+                if (now) {
+                    const u64 count = skip->skipped.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (count == 1 || count % 1200 == 0) {
+                        LOG_INFO(HW_GPU,
+                                 "Ocarina of Time: network skipped under temporal upscaling, {} "
+                                 "frames ({} not followed by a replaced output pass)",
+                                 count, skip->unfollowed.load(std::memory_order_relaxed));
+                    }
+                }
+                return now;
+            }
+            return skip->skipping.load(std::memory_order_relaxed);
+        }
+    }
     if (!BypassEnabled(program_id)) {
         return false;
     }

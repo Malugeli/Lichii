@@ -424,8 +424,11 @@ bool ShaderCache::KnownComputeShaderChecks(const ShaderInfo* shader) {
     const u64 key = shader->lowered_native->native_program_key;
     if (kepler_compute->IsNativeMode()) {
         using namespace OotNetwork;
+        // The temporal skip (EDEN_NX2_OOT_FSR_SKIP_NETWORK) reads the rasterizer's upscaler
+        // state, which GPURender owns: those passes are lent too, never decided unlent.
         const bool network_pass =
-            BypassEnabled(program_id) &&
+            (BypassEnabled(program_id) ||
+             (program_id == ProgramId && TemporalSkipEnabled())) &&
             (key == PrepassProgramKey || key == UnusedDispatchProgramKey ||
              key == NetworkProgramKey || key == OutputProgramKey ||
              std::ranges::find(BaseOutputPrograms, key, &BaseOutputProgram::key) !=

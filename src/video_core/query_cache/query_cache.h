@@ -732,6 +732,19 @@ bool QueryCacheBase<Traits>::HasPendingSync() const {
 }
 
 template <typename Traits>
+bool QueryCacheBase<Traits>::PendingSyncOnlyIn(QueryType type) const {
+    StreamerInterface* const only = impl->streamers[static_cast<size_t>(type)];
+    if (only == nullptr || !only->HasPendingSync()) {
+        return false;
+    }
+    bool other = false;
+    impl->ForEachStreamer([only, &other](StreamerInterface* streamer) {
+        other |= streamer != only && streamer->HasPendingSync();
+    });
+    return !other;
+}
+
+template <typename Traits>
 bool QueryCacheBase<Traits>::HasPendingFenceWork() const {
     bool result = false;
     impl->ForEachStreamer([&result](StreamerInterface* streamer) {
