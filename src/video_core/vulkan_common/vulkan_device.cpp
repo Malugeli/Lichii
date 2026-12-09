@@ -474,6 +474,9 @@ struct MemoryReserve {
     std::mutex mutex;
     std::condition_variable_any refill_cv;
     VkDevice device{};
+    /// The device's own calls: another Device (turbo mode's) overwrites the hooks' ones.
+    PFN_vkAllocateMemory allocate_memory{};
+    PFN_vkFreeMemory free_memory{};
     std::array<bool, VK_MAX_MEMORY_TYPES> reusable_type{};
     std::array<u32, VK_MAX_MEMORY_TYPES> type_heap{};
     /// Kept bytes of each heap, read without the lock (AllocatedUsage).
@@ -576,7 +579,7 @@ size_t ReleaseKeptMemory(VkDevice device, bool pause) {
         }
     }
     for (const auto& entry : kept) {
-        g_vma_free_memory(device, entry.second, nullptr);
+        g_reserve.free_memory(device, entry.second, nullptr);
     }
     return kept.size();
 }
@@ -636,7 +639,7 @@ bool KeepFreedMemory(VkDevice device, VkDeviceMemory memory) {
         ++g_reserve.keeps;
     }
     for (const VkDeviceMemory old_memory : replaced) {
-        g_vma_free_memory(device, old_memory, nullptr);
+        g_reserve.free_memory(device, old_memory, nullptr);
     }
     return true;
 }
@@ -698,11 +701,19 @@ void RefillMemoryReserve(std::stop_token stop_token) {
             .memoryTypeIndex = wanted->type,
         };
         VkDeviceMemory memory{};
-        const VkResult result = g_vma_allocate_memory(g_reserve.device, &info, nullptr, &memory);
+        const VkResult result =
+            g_reserve.allocate_memory(g_reserve.device, &info, nullptr, &memory);
         lock.lock();
         if (result != VK_SUCCESS) {
             ++g_reserve.failures;
             g_reserve.paused_until = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+            continue;
+        }
+        if (std::chrono::steady_clock::now() < g_reserve.paused_until) {
+            // An allocation failed meanwhile and gave the kept blocks back: this one goes too.
+            lock.unlock();
+            g_reserve.free_memory(g_reserve.device, memory, nullptr);
+            lock.lock();
             continue;
         }
         AddKeptLocked(*wanted, memory);
@@ -742,6 +753,8 @@ void InitMemoryReserve(VkDevice device, const VkPhysicalDeviceMemoryProperties& 
         g_reserve.type_heap[type] = properties.memoryTypes[type].heapIndex;
     }
     g_reserve.device = device;
+    g_reserve.allocate_memory = g_vma_allocate_memory;
+    g_reserve.free_memory = g_vma_free_memory;
     g_reserve.cap_bytes = cap;
     g_reserve.prefill_blocks = static_cast<u32>((std::min)(env("EDEN_NX2_MEMORY_PREFILL", 8), u64{64}));
     g_reserve.paused_until = {};
@@ -1391,7 +1404,6 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
             }
         }
     }
-    InitMemoryReserve(*logical, physical.GetMemoryProperties().memoryProperties, heap_size_limit);
     const VmaAllocatorCreateInfo allocator_info{
             .flags = flags,
             .physicalDevice = physical,
@@ -1414,6 +1426,12 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
     };
 
     vk::Check(vmaCreateAllocator(&allocator_info, &allocator));
+    // After the last throw: a constructor that throws has no destructor to stop the thread. Only
+    // the renderer's device (turbo mode's makes a buffer once).
+    if (surface != VkSurfaceKHR{}) {
+        InitMemoryReserve(*logical, physical.GetMemoryProperties().memoryProperties,
+                          heap_size_limit);
+    }
 
     owns_static_pipeline_cache = surface != VkSurfaceKHR{};
     LoadStaticPipelineCache();
