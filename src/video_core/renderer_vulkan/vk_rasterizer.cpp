@@ -763,11 +763,15 @@ RasterizerVulkan::RasterizerVulkan(Core::Frontend::EmuWindow& emu_window_, Tegra
     VideoCommon::GpuSplit::Get().SetRenderFlushHook(
         [](void* argument) { static_cast<Scheduler*>(argument)->FlushDeferred(); }, &scheduler);
     VideoCommon::GpuSplit::Get().SetLendHooks(&LendEnter, &LendLeave, this);
-    // EDEN_NX2_RENDER_FOLLOWER_AMD=1: allow the render follower on AMD's Windows driver too
-    // (excluded since its port; Fritchii runs it on an RX 9070 XT).
+    // AMD's Windows driver was excluded since the port (41119ac1c0) for the crashes Fritchii saw
+    // on an RX 9070 XT: a vertex bind lost to a new command buffer, and a submit (an ASTC decode)
+    // between a held draw's bind and its recording. Here BufferArena rebinds vertices in a new
+    // command buffer, and Configure hands a draw to GPURender only if no render pass began or
+    // ended (so nothing submitted) since its binding started. EDEN_NX2_RENDER_FOLLOWER_AMD=0
+    // restores the exclusion.
     const bool follower_amd = [] {
         const char* const value = std::getenv("EDEN_NX2_RENDER_FOLLOWER_AMD");
-        return value != nullptr && value[0] == '1';
+        return value == nullptr || value[0] != '0';
     }();
     VideoCommon::GpuSplit::Get().ConfigureRenderFollower(
         scheduler.RenderRecordersEnabled(), scheduler.BufferArenaEnabled(),
@@ -6903,17 +6907,18 @@ void RasterizerVulkan::UpdateDynamicStates(const GraphicsPipeline* pipeline) {
         !device.IsExtExtendedDynamicState3BlendingSupported() ||
         (pipeline ? pipeline->ColorOutputMask() : ~0U) == last_color_output_mask;
     const auto driver_id = device.GetDriverID();
-    // The AMD logic op workaround below rewrites logic_op.enable from the vertex formats on
-    // every full pass. EDEN_NX2_AMD_DYNAMIC_FAST=1: skip the full pass on AMD as elsewhere while
-    // logic_op.enable is 0, where the workaround does nothing, so the pass would record nothing.
+    // The AMD logic op workaround below clears logic_op.enable when a vertex attribute is float.
+    // Its inputs are logic_op.enable and the vertex formats; a write to either raises
+    // LogicOpEnable, VertexInput or VertexAttributeN, all in dynamic_state_mask, and only the
+    // full pass clears them. With those flags clean the workaround gives what it gave on the
+    // last full pass, so EDEN_NX2_AMD_DYNAMIC_FAST=1 lets AMD skip the pass as elsewhere.
     static const bool amd_dynamic_fast = [] {
         const char* const value = std::getenv("EDEN_NX2_AMD_DYNAMIC_FAST");
         return value != nullptr && value[0] == '1';
     }();
     const bool amd_logic_op =
-        (driver_id == VkDriverIdKHR::VK_DRIVER_ID_AMD_OPEN_SOURCE ||
-         driver_id == VkDriverIdKHR::VK_DRIVER_ID_AMD_PROPRIETARY) &&
-        (!amd_dynamic_fast || regs.logic_op.enable != 0);
+        !amd_dynamic_fast && (driver_id == VkDriverIdKHR::VK_DRIVER_ID_AMD_OPEN_SOURCE ||
+                              driver_id == VkDriverIdKHR::VK_DRIVER_ID_AMD_PROPRIETARY);
     if (!emulated_mesh && !topology_changed && !far_plane && !state_tracker.StencilReset() &&
         device.IsExtExtendedDynamicStateSupported() && blending_clean && !amd_logic_op &&
         (flags & dynamic_state_mask).none()) [[likely]] {
