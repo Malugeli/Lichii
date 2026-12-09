@@ -8,12 +8,15 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <fstream>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -178,7 +181,58 @@ struct Job {
     size_t seq{};
     std::vector<u8> program;
     ComputeControl control{};
+    /// EDEN_NX2_COMPUTE_SPIRV_LOG: the program's control section, for its .ctl log
+    std::vector<u8> raw_control;
+    /// EDEN_NX2_COMPUTE_SPIRV_LOG: the program's whole code allocation, for the code dump
+    std::vector<u8> raw_allocation;
+    /// EDEN_NX2_COMPUTE_PRECOMPILE: the program's own constants (constant buffer 1, which holds
+    /// its BRX branch tables): its code allocation from the instruction allocation on (control
+    /// section +64 to +68). The code itself ends before that (+56), so its last bytes are code.
+    std::vector<u8> bank1;
 };
+
+/// EDEN_NX2_COMPUTE_SPIRV_LOG=<file>: <file>.ctl gets one line per converted compute program with
+/// its shader hash and the words of its control section from byte 80.
+/// EDEN_NX2_COMPUTE_CODE_DUMP=<hash>,... (or * for all): those programs' game-file code and
+/// control section go to <file>.<hash>.code and <file>.<hash>.control, its whole code allocation
+/// to <file>.<hash>.alloc and its constant buffer 1 to <file>.<hash>.bank1.
+void LogComputeControl(u64 shader_hash, std::span<const u8> control, std::span<const u8> code,
+                       std::span<const u8> allocation, std::span<const u8> bank1) {
+    const char* const log_path = std::getenv("EDEN_NX2_COMPUTE_SPIRV_LOG");
+    static std::FILE* const file = [log_path] {
+        return log_path != nullptr && *log_path != '\0'
+                   ? std::fopen(fmt::format("{}.ctl", log_path).c_str(), "a")
+                   : nullptr;
+    }();
+    if (file == nullptr) {
+        return;
+    }
+    if (const char* const dump = std::getenv("EDEN_NX2_COMPUTE_CODE_DUMP");
+        dump != nullptr && (std::string_view{dump} == "*" ||
+                            std::string_view{dump}.find(fmt::format("{:016x}", shader_hash)) !=
+                                std::string_view::npos)) {
+        const auto write = [&](const char* suffix, std::span<const u8> bytes) {
+            std::ofstream out(fmt::format("{}.{:016x}.{}", log_path, shader_hash, suffix),
+                              std::ios::binary);
+            out.write(reinterpret_cast<const char*>(bytes.data()),
+                      static_cast<std::streamsize>(bytes.size()));
+        };
+        write("code", code);
+        write("control", control);
+        write("alloc", allocation);
+        write("bank1", bank1);
+    }
+    std::string line = fmt::format("ctl shader={:016x} words80=", shader_hash);
+    for (size_t offset = 80; offset + 4 <= control.size() && offset < 160; offset += 4) {
+        u32 word;
+        std::memcpy(&word, control.data() + offset, sizeof(word));
+        line += fmt::format("{:x},", word);
+    }
+    static std::mutex mutex;
+    std::scoped_lock lock{mutex};
+    std::fprintf(file, "%s\n", line.c_str());
+    std::fflush(file);
+}
 
 struct JobResult {
     bool ok{};
@@ -278,8 +332,14 @@ private:
                 LOG_DEBUG(Render_Vulkan, "Shader precache: program not converted: {}", *error);
                 return result;
             }
-            result.bytes = ComputeEntry(lowered, job.control, result.compute_key);
+            result.bytes = ComputeEntry(lowered, job.control, result.compute_key, job.bank1);
             result.ok = true;
+            if (!job.raw_control.empty()) {
+                u64 shader_hash;
+                std::memcpy(&shader_hash, result.compute_key.data(), sizeof(shader_hash));
+                LogComputeControl(shader_hash, job.raw_control, job.program, job.raw_allocation,
+                                  job.bank1);
+            }
         } catch (const std::exception& e) {
             LOG_DEBUG(Render_Vulkan, "Shader precache: conversion failed: {}", e.what());
         }
@@ -714,6 +774,9 @@ Result BuildWarmFilesWith(Core::System& system, const fs::path& game_path, u64 t
         }
     };
 
+    const char* const compute_log = std::getenv("EDEN_NX2_COMPUTE_SPIRV_LOG");
+    const bool log_control = compute_log != nullptr && *compute_log != '\0';
+    const bool with_bank1 = ComputePrecompileRequested();
     // Every program the readers find, from archives and asset packs alike
     const auto on_record = [&](const ShaderRecord& record) {
         if (record.stage != ProgramStage::Compute) {
@@ -738,6 +801,18 @@ Result BuildWarmFilesWith(Core::System& system, const fs::path& game_path, u64 t
         job.control = *values;
         job.seq = seq++;
         job.program.assign(record.code.begin(), record.code.end());
+        if (log_control) {
+            job.raw_control.assign(record.control.begin(), record.control.end());
+            job.raw_allocation.assign(record.allocation.begin(), record.allocation.end());
+        }
+        if (with_bank1 && record.control.size() >= 72) {
+            u32 instructions;
+            std::memcpy(&instructions, record.control.data() + 64, sizeof(instructions));
+            if (instructions < record.allocation.size()) {
+                const auto constants = record.allocation.subspan(instructions);
+                job.bank1.assign(constants.begin(), constants.end());
+            }
+        }
         converter->Push(std::move(job));
         while (converter->Pending() > MaxPendingJobs && !stop.stop_requested()) {
             if (auto r = converter->Next(true)) {
@@ -863,8 +938,13 @@ void BuildPredictInventory(Core::System& system, const fs::path& game_path, u64 
     std::unordered_map<u64, std::vector<u32>> group_members;
     BuildOptions options;
     std::error_code ec;
-    options.output_dir = fs::temp_directory_path(ec) / fmt::format("lichii-predict-{:016x}", title_id);
-    options.graphics_only = true;
+    // EDEN_NX2_COMPUTE_PRECOMPILE: the compute programs of the same pass go to the title's
+    // precache file, which the renderer's compute precompile builds from.
+    const bool with_compute = ComputePrecompileRequested();
+    options.output_dir =
+        with_compute ? TitleDir(title_id)
+                     : fs::temp_directory_path(ec) / fmt::format("lichii-predict-{:016x}", title_id);
+    options.graphics_only = !with_compute;
     options.on_graphics = [&](const ShaderRecord& record) {
         const auto [found, inserted] = seen.try_emplace(
             PairHash{Hash128(record.code), Hash128(record.control)},
@@ -897,12 +977,15 @@ void BuildPredictInventory(Core::System& system, const fs::path& game_path, u64 
     };
     const auto begin = std::chrono::steady_clock::now();
     const Result result = BuildWarmFilesWith(system, game_path, title_id, options, {}, {});
-    std::error_code ignored;
-    fs::remove_all(options.output_dir, ignored);
+    if (!with_compute) {
+        std::error_code ignored;
+        fs::remove_all(options.output_dir, ignored);
+    }
     LOG_INFO(Render_Vulkan,
              "PREDICT inventory: {} distinct graphics programs from {} archives and {} packs ({}), "
-             "{:.1f} s",
+             "{} compute programs written ({} skipped), {:.1f} s",
              programs.size(), result.archives, result.packs, result.ok ? "ok" : result.error,
+             result.compute_programs, result.skipped,
              std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count());
     // Distinct groups of two or more programs (a vertex and a pixel program, or a pixel, task and
     // mesh program): the game's own pairing.
@@ -919,6 +1002,11 @@ void BuildPredictInventory(Core::System& system, const fs::path& game_path, u64 
     predict_inventory = std::move(programs);
     predict_groups.assign(groups.begin(), groups.end());
     predict_inventory_ready.store(true, std::memory_order_release);
+}
+
+bool ComputePrecompileRequested() {
+    static const bool requested = std::getenv("EDEN_NX2_COMPUTE_PRECOMPILE") != nullptr;
+    return requested;
 }
 
 const std::vector<InventoryProgram>* PredictInventory() {

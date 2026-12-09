@@ -65,6 +65,10 @@ struct LogRecord;
 struct ProgramRecord;
 } // namespace VideoCommon::ShaderCacheV2
 
+namespace VideoCommon {
+struct GuessMissing;
+}
+
 namespace Vulkan {
 
 using Maxwell = Tegra::Engines::Maxwell3D::Regs;
@@ -441,8 +445,18 @@ private:
     /// same pipeline finds the driver's work done. The cached graphics pipelines the boot skipped
     /// are the background prebuild's. Reports progress through `callback` and returns when it is
     /// done, skipped from the loading screen or the load is stopped.
+    /// `guess_override`: answers for the reads the precache file's programs lack, instead of the
+    /// default GuessMissing; it must outlive the call.
     void PrecacheShaders(u64 title_id, std::stop_token stop_loading,
-                         const VideoCore::DiskResourceLoadCallback& callback);
+                         const VideoCore::DiskResourceLoadCallback& callback,
+                         const VideoCommon::GuessMissing* guess_override = nullptr);
+
+    /// EDEN_NX2_COMPUTE_PRECOMPILE: the game files' compute programs (the precache file the
+    /// inventory pass writes) compiled before the game starts, whatever precache_shaders says.
+    /// Their storage pointer slots get the answers of the compute records in `plan`.
+    void ComputePrecompile(u64 title_id,
+                           std::span<const VideoCommon::ShaderCacheV2::LogRecord* const> plan,
+                           std::stop_token stop_loading);
 
     const Device& device;
     Scheduler& scheduler;

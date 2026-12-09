@@ -185,15 +185,21 @@ std::optional<ComputeControl> ReadComputeControl(std::span<const u8> control) {
 }
 
 std::vector<u8> ComputeEntry(const LoweredCode& lowered, const ComputeControl& control,
-                             ComputeKey& key) {
+                             ComputeKey& key, std::span<const u8> bank1) {
+    const size_t bank1_words = bank1.size() / sizeof(u32);
     std::vector<u8> out;
-    out.reserve(4 + EnvHeaderSize + lowered.code.size() + 16 + key.size());
+    out.reserve(4 + EnvHeaderSize + lowered.code.size() + bank1_words * 12 + 16 + key.size());
     Put<u32>(out, 1);
     // Like InitializeNativeCode: the program's own bank when it names one.
     const u32 texture_bound = lowered.texture_buffer != ~0U ? lowered.texture_buffer : 0;
-    PutEnvHeader(out, lowered.code.size(), 0, control.local_memory, texture_bound, 80,
+    PutEnvHeader(out, lowered.code.size(), bank1_words, control.local_memory, texture_bound, 80,
                  ComputeStage);
     PutBytes(out, lowered.code);
+    // Constant buffer values, keyed as FileEnvironment reads them (bank << 32 | offset)
+    for (size_t word = 0; word < bank1_words; ++word) {
+        Put<u64>(out, (u64{1} << 32) | static_cast<u64>(word * sizeof(u32)));
+        Put<u32>(out, Get<u32>(bank1, word * sizeof(u32)));
+    }
     for (const u32 size : control.workgroup) {
         Put<u32>(out, size);
     }
