@@ -4201,32 +4201,33 @@ void PipelineCache::GraphicsPrecompile(
     std::atomic<size_t> budget_stop_item{~size_t{0}};
     std::atomic<u64> budget_left_hint{~0ULL};
     if (budget.enabled) {
-        const char* limited_by = "";
-        const u64 left = budget.Left(&limited_by);
         LOG_INFO(Render_Vulkan,
-                 "GRAPHICS PRECOMPILE DRIVER BUDGET start: folder {} MiB of {} MiB, file limit "
-                 "{} MiB -> {} MiB may be added (limited by the {})",
-                 budget.folder_before >> 20, budget.folder_limit >> 20, budget.file_limit >> 20,
-                 left >> 20, limited_by);
+                 "GRAPHICS PRECOMPILE DRIVER BUDGET start: folder {} MiB of {} MiB -> {} MiB may "
+                 "be added; a grown cache file stops at {} MiB",
+                 budget.folder_before >> 20, budget.folder_limit >> 20,
+                 budget.FolderSpace() >> 20, budget.file_limit >> 20);
     }
     // Next check: every 64 units, and every 8 once less than 256 MiB is left
     const auto budget_check = [&](size_t item) {
         if (!budget.enabled || budget_full) {
             return;
         }
-        static constexpr u64 Margin = 64ULL << 20; // One growth step of the driver's file
         const char* limited_by = "";
-        const u64 left = budget.Left(&limited_by);
+        u64 left = 0;
+        const bool exhausted = budget.Exhausted(&limited_by, &left);
         budget_left_hint.store(left, std::memory_order_relaxed);
-        if (left <= Margin) {
+        if (exhausted) {
             bool expected = false;
             if (budget_full.compare_exchange_strong(expected, true)) {
                 budget_stop_item = item;
                 LOG_WARNING(Render_Vulkan,
                             "GRAPHICS PRECOMPILE DRIVER BUDGET reached at unit {} of {} ({} MiB "
                             "left, limited by the {}): the remaining units are not precompiled, "
-                            "so the driver neither wraps its cache file nor prunes its folder",
+                            "so the driver neither wraps its cache file nor prunes its folder; "
+                            "the precompile is not marked done",
                             item, units.size(), left >> 20, limited_by);
+                // The background whole-pipeline replacements would add to it as well
+                DriverCacheFiles::LowHeadroomFlag() = true;
             }
         }
     };
@@ -4650,15 +4651,17 @@ void PipelineCache::GraphicsPrecompile(
     }
     if (budget.enabled) {
         const char* limited_by = "";
-        const u64 left = budget.Left(&limited_by);
+        u64 grown = 0;
+        const u64 left = budget.Left(&limited_by, &grown);
         const size_t stop_item = budget_stop_item.load();
         LOG_INFO(Render_Vulkan,
-                 "GRAPHICS PRECOMPILE DRIVER BUDGET end: {} | {} MiB left (limited by the {}) | "
-                 "units by priority: recorded {}, pre and pixel {}, one program {}, other {}",
+                 "GRAPHICS PRECOMPILE DRIVER BUDGET end: {} | grown {} MiB, {} MiB left (limited "
+                 "by the {}) | units by priority: recorded {}, pre and pixel {}, one program {}, "
+                 "other {}",
                  budget_full ? fmt::format("stopped at unit {} of {}", stop_item, units.size())
                              : std::string{"every unit fitted"},
-                 left >> 20, limited_by, rank_units[0], rank_units[1], rank_units[2],
-                 rank_units[3]);
+                 grown >> 20, left >> 20, limited_by, rank_units[0], rank_units[1],
+                 rank_units[2], rank_units[3]);
     }
     LOG_INFO(Render_Vulkan,
              "GRAPHICS PRECOMPILE DONE{} mode={} units={} (mesh units without recorded state {}) "
@@ -4710,6 +4713,12 @@ void PipelineCache::GraphicsPrecompile(
         for (const u64 hash : shared.compiled) {
             file.write(reinterpret_cast<const char*>(&hash), sizeof(hash));
         }
+    }
+    if (budget_full) {
+        // Incomplete: the next boot precompiles again (what is in the driver cache adds nothing)
+        LOG_WARNING(Render_Vulkan,
+                    "GRAPHICS PRECOMPILE not marked done: the driver cache budget stopped it");
+        return;
     }
     std::ofstream marker(marker_path, std::ios::binary | std::ios::trunc);
     marker << stamp;
@@ -4854,6 +4863,7 @@ void PipelineCache::PrecompileRecordPipelines(
     std::atomic<size_t> from_stored{};
     std::atomic<size_t> rejected{};
     std::atomic<size_t> failed{};
+    std::atomic<size_t> not_stored{};
     std::mutex built_mutex;
     std::vector<u64> built;
     const size_t thread_count = std::min<size_t>(
@@ -4871,7 +4881,8 @@ void PipelineCache::PrecompileRecordPipelines(
                      item = next++) {
                     if (budget.enabled && item % 64 == 0) {
                         const char* limited_by = "";
-                        if (const u64 left = budget.Left(&limited_by); left <= (64ULL << 20)) {
+                        u64 left = 0;
+                        if (budget.Exhausted(&limited_by, &left)) {
                             if (!budget_full.exchange(true)) {
                                 LOG_WARNING(Render_Vulkan,
                                             "PRECOMPILE RECORDS DRIVER BUDGET reached at {} of {} "
@@ -4919,8 +4930,15 @@ void PipelineCache::PrecompileRecordPipelines(
                     (o.binary_result == 1   ? from_stored
                      : o.binary_result == 2 ? rejected
                                             : compiled)++;
+                    // Listed as done only with its binary in the store: one the store didn't
+                    // take (session cap, ceiling) is built again at the next boot
+                    const u64 record_key = GraphicsRecordKey(job.key);
+                    if (!pipeline_binaries->HoldsGraphics(record_key)) {
+                        ++not_stored;
+                        continue;
+                    }
                     std::scoped_lock lock{built_mutex};
-                    built.push_back(GraphicsRecordKey(job.key));
+                    built.push_back(record_key);
                 }
             });
         }
@@ -4943,9 +4961,11 @@ void PipelineCache::PrecompileRecordPipelines(
     const u64 written_bytes = after.written_bytes - before.written_bytes;
     LOG_INFO(Render_Vulkan,
              "PRECOMPILE RECORDS done: {} pipelines built ({} compiled, {} from stored binaries, "
-             "{} stored ones rejected and compiled), {} failed | {} binaries stored, {} bytes, {} "
-             "bytes per pipeline | {:.1f} s on {} threads",
+             "{} stored ones rejected and compiled), {} failed, {} built but not stored (not "
+             "listed) | {} binaries stored, {} bytes, {} bytes per pipeline | {:.1f} s on {} "
+             "threads",
              built.size(), compiled.load(), from_stored.load(), rejected.load(), failed.load(),
+             not_stored.load(),
              written, written_bytes, written != 0 ? written_bytes / written : 0,
              std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count(),
              thread_count);

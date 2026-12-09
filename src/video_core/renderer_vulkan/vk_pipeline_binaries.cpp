@@ -267,7 +267,7 @@ bool PipelineBinaries::HasStoredGraphics(const VkGraphicsPipelineCreateInfo& ci,
         !(driver_key = KeyBytes(pipeline_key))) {
         return false;
     }
-    const auto payload = store.Find(RecordKind::Graphics, key);
+    const auto payload = store.Find(RecordKind::GraphicsBinary, key);
     if (!payload) {
         return false;
     }

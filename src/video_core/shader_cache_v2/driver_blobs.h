@@ -131,6 +131,9 @@ public:
     /// this session isn't stored again unless its payload was rejected.
     void Store(RecordKind kind, u64 key, std::span<const u8> payload);
 
+    /// Whether a usable payload of this pipeline is in the file or queued for it (not rejected)
+    [[nodiscard]] bool Holds(RecordKind kind, u64 key) const;
+
     /// The file has reached ceiling_bytes: nothing more is stored this session.
     [[nodiscard]] bool Full() const;
 

@@ -207,8 +207,11 @@ inline u64 ReserveBytes() {
     return reserve;
 }
 
-/// Precompile byte budget (EDEN_NX2_PRECOMPILE_DRIVER_BUDGET=0 turns it off). The precompile stops
-/// before either limit is passed, so neither the driver's wrap nor its folder pruning evicts:
+/// Precompile byte budget (EDEN_NX2_PRECOMPILE_DRIVER_BUDGET=0 turns it off). Only what the cache
+/// files grew since the precompile started counts, against the space the limits left at its
+/// start: a precompile that finds its libraries in the cache adds nothing and never stops, one
+/// that adds stops before either limit is passed, so neither the driver's wrap nor its folder
+/// pruning evicts:
 /// - file: no cache file that grew during the precompile may reach WrapBytes - ReserveBytes()
 ///   (the wrap overwrites the oldest entries, the precompile's own);
 /// - folder: all cache files together stay below EDEN_NX2_DRIVER_CACHE_FOLDER_MIB (default 4160).
@@ -254,23 +257,47 @@ struct Budget {
         return b;
     }
 
-    /// Bytes the precompile may still add (0: stop), and why it is the smaller one
-    u64 Left(const char** limited_by = nullptr) const {
-        u64 folder = 0;
+    /// The folder's space below its limit when the precompile started
+    u64 FolderSpace() const {
+        return folder_before < folder_limit ? folder_limit - folder_before : 0;
+    }
+
+    /// Bytes the precompile may still add, which limit that is, and what the files grew so far
+    u64 Left(const char** limited_by = nullptr, u64* grown_out = nullptr) const {
+        u64 grown = 0;
         u64 largest_grown = 0;
         for (const auto& [name, size] : Sizes()) {
-            folder += size;
             const auto it = sizes_before.find(name);
-            if (it == sizes_before.end() || size > it->second) {
+            const u64 was = it == sizes_before.end() ? 0 : it->second;
+            if (size > was) {
+                grown += size - was;
                 largest_grown = std::max(largest_grown, size);
             }
         }
-        const u64 folder_left = folder < folder_limit ? folder_limit - folder : 0;
-        const u64 file_left = largest_grown < file_limit ? file_limit - largest_grown : 0;
+        const u64 folder_space = FolderSpace();
+        const u64 folder_left = grown < folder_space ? folder_space - grown : 0;
+        const u64 file_left = largest_grown == 0             ? ~0ULL
+                              : largest_grown < file_limit ? file_limit - largest_grown
+                                                           : 0;
         if (limited_by != nullptr) {
             *limited_by = folder_left <= file_left ? "folder" : "file";
         }
+        if (grown_out != nullptr) {
+            *grown_out = grown;
+        }
         return std::min(folder_left, file_left);
+    }
+
+    /// Whether the precompile stops now: it grew a cache file, and less than one growth step of
+    /// the driver's file (64 MiB) is left. Without growth nothing can be evicted.
+    bool Exhausted(const char** limited_by = nullptr, u64* left_out = nullptr) const {
+        static constexpr u64 Margin = 64ULL << 20;
+        u64 grown = 0;
+        const u64 left = Left(limited_by, &grown);
+        if (left_out != nullptr) {
+            *left_out = left;
+        }
+        return grown != 0 && left <= Margin;
     }
 };
 

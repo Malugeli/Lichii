@@ -265,6 +265,12 @@ void DriverBlobStore::OnWritten(std::span<const WrittenRecord> records) {
     }
 }
 
+bool DriverBlobStore::Holds(RecordKind kind, u64 key) const {
+    std::scoped_lock lock{mutex};
+    const auto it = index.find({kind, key});
+    return !closed && it != index.end() && it->second.state != State::Rejected;
+}
+
 bool DriverBlobStore::Full() const {
     std::scoped_lock lock{mutex};
     return file_bytes >= options.ceiling_bytes;

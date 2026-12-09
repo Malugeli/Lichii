@@ -42,6 +42,11 @@ public:
     [[nodiscard]] vk::Pipeline CreateComputePipeline(const VkComputePipelineCreateInfo& ci,
                                                      VkPipelineCache cache, u64 key);
 
+    /// Whether a usable binary of the graphics pipeline with this v2 key is stored or queued
+    [[nodiscard]] bool HoldsGraphics(u64 key) const {
+        return store.Holds(VideoCommon::ShaderCacheV2::RecordKind::GraphicsBinary, key);
+    }
+
     [[nodiscard]] VideoCommon::ShaderCacheV2::DriverBlobCounts Counts() const {
         return store.Counts();
     }

@@ -80,6 +80,9 @@ struct Stored {
 /// Driver id, driver version, pipeline cache UUID
 using Stamp = std::array<u8, 24>;
 constexpr char FileMagic[8] = {'L', 'B', 'I', 'N', '0', '0', '0', '2'};
+/// Largest decompressed blob read back (a library's binaries were ~85 KB on AMD 2.0.416): a
+/// damaged or foreign size never makes the reader allocate more
+constexpr u64 MaxRawBytes = u64{64} << 20;
 
 struct State {
     const vk::DeviceDispatch* dld{};
@@ -173,6 +176,9 @@ inline bool Decode(const u8* at, size_t size, Decoded& out) {
 
 /// The blob of a stored entry, decompressed
 inline bool Unpack(const u8* data, size_t size, u64 raw, std::vector<u8>& out) {
+    if (raw == 0 || raw > MaxRawBytes) {
+        return false;
+    }
     auto unpacked = Common::Compression::TryDecompressDataZSTD(std::span<const u8>{data, size},
                                                                static_cast<size_t>(raw));
     if (!unpacked || unpacked->size() != raw) {
@@ -359,6 +365,7 @@ inline void Init(const vk::DeviceDispatch& dld, VkDevice device, bool binaries_e
         std::string key(reinterpret_cast<const char*>(at), key_size);
         at += key_size;
         ok = Detail::Take(at, end, raw_size) && Detail::Take(at, end, blob_size) &&
+             raw_size != 0 && raw_size <= Detail::MaxRawBytes &&
              static_cast<u64>(end - at) >= blob_size;
         if (!ok) {
             break;

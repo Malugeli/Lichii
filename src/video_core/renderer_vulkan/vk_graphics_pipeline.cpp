@@ -3194,7 +3194,9 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
     };
     if (can_defer) {
         deferred->emplace(binding);
-        (*deferred)->bind_pipeline = scheduler.UpdateGraphicsPipeline(this);
+        (*deferred)->bind_pipeline = scheduler.UpdateGraphicsPipeline(this) ||
+                                     (replaced_unbound.load(std::memory_order_relaxed) &&
+                                      replaced_unbound.exchange(false, std::memory_order_acq_rel));
         (*deferred)->down_factor = Settings::values.resolution_info.down_factor;
         if (descriptor_set_layout && !uses_descriptor_buffer && num_descriptor_entries != 0) {
             (*deferred)->descriptors = std::make_shared<const std::vector<DescriptorUpdateEntry>>(
