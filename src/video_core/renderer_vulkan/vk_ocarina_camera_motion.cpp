@@ -19,6 +19,8 @@
 #include "video_core/host_shaders/ocarina_dlss_output_comp_spv.h"
 #include "video_core/host_shaders/ocarina_dlss_4k_composite_comp_spv.h"
 #include "video_core/host_shaders/ocarina_dlss_4k_reference_comp_spv.h"
+#include "video_core/host_shaders/ocarina_dlss_4k_reference_linear_comp_spv.h"
+#include "video_core/host_shaders/ocarina_dlss_4k_final_comp_spv.h"
 #include "video_core/host_shaders/ocarina_dlss_bias_comp_spv.h"
 #include "video_core/host_shaders/ocarina_dlss_effects_base_comp_spv.h"
 #include "video_core/host_shaders/ocarina_dlss_effects_comp_spv.h"
@@ -470,10 +472,66 @@ public:
     }
 };
 
+/// Copies the game's final pass result, which the game draws its HUD over next.
+class OcarinaFinalCopyPass final : public ComputePass {
+    static constexpr std::array push{VkPushConstantRange{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(u32)}};
+
+public:
+    OcarinaFinalCopyPass(const Device& device_, Scheduler& scheduler, DescriptorPool& pool)
+        : ComputePass(device_, scheduler, pool, BINDINGS, TEMPLATES, BANK, push,
+                      OCARINA_DLSS_4K_FINAL_COMP_SPV) {}
+
+    void Record(Scheduler& scheduler, const void* descriptors, VkImage output, VkExtent2D extent,
+                bool encode_srgb) {
+        scheduler.Record([this, descriptors, output, extent, encode_srgb](vk::CommandBuffer cmd) {
+            const VkImageMemoryBarrier prepare = ProbeBarrier(
+                output, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+            const VkMemoryBarrier sample_color{
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+            };
+            cmd.PipelineBarrier(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, sample_color, {}, prepare);
+            const VkDescriptorSet set = descriptor_allocator.Commit();
+            device.GetLogical().UpdateDescriptorSet(set, *descriptor_template, descriptors);
+            cmd.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *pipeline);
+            cmd.BindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, *layout, 0, set, {});
+            const u32 encode = encode_srgb ? 1U : 0U;
+            cmd.PushConstants(*layout, VK_SHADER_STAGE_COMPUTE_BIT, encode);
+            cmd.Dispatch((extent.width + 7) / 8, (extent.height + 7) / 8, 1);
+            // The game's HUD draws write the target this read.
+            const VkMemoryBarrier done{
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+            };
+            cmd.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                0, done);
+        });
+    }
+};
+
 class OcarinaCompositePass final : public ComputePass {
+public:
+    struct Controls {
+        u32 use_dlss;
+        u32 pq;
+        f32 pq_scale;
+        u32 show_native;
+    };
+
+private:
     static constexpr auto bindings = [] {
-        std::array<VkDescriptorSetLayoutBinding, 4> result{};
-        for (u32 i = 0; i < 4; ++i) {
+        std::array<VkDescriptorSetLayoutBinding, 6> result{};
+        for (u32 i = 0; i < 6; ++i) {
             result[i] = {i, i == 3 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE :
                                     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                          1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
@@ -481,15 +539,16 @@ class OcarinaCompositePass final : public ComputePass {
         return result;
     }();
     static constexpr auto templates = [] {
-        std::array<VkDescriptorUpdateTemplateEntry, 4> result{};
-        for (u32 i = 0; i < 4; ++i) {
+        std::array<VkDescriptorUpdateTemplateEntry, 6> result{};
+        for (u32 i = 0; i < 6; ++i) {
             result[i] = {i, 0, 1, bindings[i].descriptorType,
                          i * sizeof(DescriptorUpdateEntry), sizeof(DescriptorUpdateEntry)};
         }
         return result;
     }();
-    static constexpr DescriptorBankInfo bank{.textures = 3, .images = 1, .score = 4};
-    static constexpr std::array push{VkPushConstantRange{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(u32)}};
+    static constexpr DescriptorBankInfo bank{.textures = 5, .images = 1, .score = 6};
+    static constexpr std::array push{
+        VkPushConstantRange{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(Controls)}};
 
 public:
     OcarinaCompositePass(const Device& device_, Scheduler& scheduler, DescriptorPool& pool)
@@ -497,8 +556,8 @@ public:
                       OCARINA_DLSS_4K_COMPOSITE_COMP_SPV) {}
 
     void Record(Scheduler& scheduler, const void* descriptors, VkImage image,
-                const OcarinaUpscaler& upscaler, u64 frame) {
-        scheduler.Record([this, descriptors, image, &upscaler, frame](vk::CommandBuffer cmd) {
+                const OcarinaUpscaler& upscaler, u64 frame, Controls controls) {
+        scheduler.Record([this, descriptors, image, &upscaler, frame, controls](vk::CommandBuffer cmd) {
             const auto output = ProbeBarrier(image, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
                                              VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                                              VK_IMAGE_LAYOUT_GENERAL);
@@ -515,8 +574,9 @@ public:
             device.GetLogical().UpdateDescriptorSet(set, *descriptor_template, descriptors);
             cmd.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *pipeline);
             cmd.BindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, *layout, 0, set, {});
-            const u32 enabled = !upscaler.EvaluationFailed();
-            cmd.PushConstants(*layout, VK_SHADER_STAGE_COMPUTE_BIT, enabled);
+            Controls pushed = controls;
+            pushed.use_dlss = !upscaler.EvaluationFailed();
+            cmd.PushConstants(*layout, VK_SHADER_STAGE_COMPUTE_BIT, pushed);
             cmd.Dispatch(3840 / 8, 2160 / 8, 1);
             const VkMemoryBarrier complete{
                 .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -529,7 +589,7 @@ public:
                                     VK_PIPELINE_STAGE_TRANSFER_BIT |
                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                 0, complete);
-            if (enabled && (!logged || frame % 120 == 0)) {
+            if (pushed.use_dlss && (!logged || frame % 120 == 0)) {
                 LOG_INFO(Render_Vulkan, "Ocarina temporal presented 3840x2160 frame={}", frame);
                 logged = true;
             }
@@ -778,6 +838,13 @@ struct OcarinaUpscaler::Impl {
     Matrix last_view_projection{};
     vk::Image native_scene;
     vk::ImageView native_scene_view;
+    vk::Image native_linear; ///< HDR10: the 1440p scene as the final pass reads it
+    vk::ImageView native_linear_view;
+    std::unique_ptr<OcarinaColorPass> reference_linear_pass;
+    bool reference_linear{}; ///< the last SaveSceneReference filled native_linear
+    vk::Image native_final; ///< the game's final pass result before its HUD
+    vk::ImageView native_final_view;
+    std::unique_ptr<OcarinaFinalCopyPass> final_pass;
     vk::Image composite;
     vk::ImageView composite_view;
     std::unique_ptr<OcarinaColorPass> reference_pass;
@@ -817,9 +884,26 @@ bool OcarinaUpscaler::EvaluationFailed() const {
     return impl->Failed();
 }
 
-void OcarinaUpscaler::SaveSceneReference(VkImageView color) {
+void OcarinaUpscaler::SaveSceneReference(VkImageView color, bool linear) {
     auto& state = *impl;
     constexpr VkExtent2D extent{2560, 1440};
+    state.reference_linear = linear;
+    if (linear) {
+        if (!state.native_linear_view) {
+            constexpr VkFormat format = VK_FORMAT_R16G16B16A16_SFLOAT;
+            state.native_linear = CreateOcarinaImage(
+                state.allocator, extent, format,
+                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+            state.native_linear_view = CreateOcarinaView(state.device, *state.native_linear, format);
+            state.reference_linear_pass = std::make_unique<OcarinaColorPass>(
+                state.device, state.scheduler, state.pool, OCARINA_DLSS_4K_REFERENCE_LINEAR_COMP_SPV);
+        }
+        state.queue.Acquire(state.scheduler, 2);
+        state.queue.AddSampledImage(color, state.PointSampler());
+        state.queue.AddImage(*state.native_linear_view);
+        state.reference_linear_pass->Record(state.scheduler, state.queue.UpdateData(),
+                                            *state.native_linear, extent, this);
+    }
     if (!state.native_scene_view) {
         constexpr VkFormat format = VK_FORMAT_R16G16B16A16_SFLOAT;
         state.native_scene = CreateOcarinaImage(state.allocator, extent, format,
@@ -836,10 +920,34 @@ void OcarinaUpscaler::SaveSceneReference(VkImageView color) {
     state.scheduler.InvalidateState();
 }
 
-void OcarinaUpscaler::Composite4k(VkImageView native_composite, u64 frame) {
+void OcarinaUpscaler::SaveFinalPass(VkImageView target, bool srgb) {
+    auto& state = *impl;
+    constexpr VkExtent2D extent{2560, 1440};
+    if (!state.native_final_view) {
+        constexpr VkFormat format = VK_FORMAT_R16G16B16A16_SFLOAT;
+        state.native_final = CreateOcarinaImage(state.allocator, extent, format,
+                                               VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
+        state.native_final_view = CreateOcarinaView(state.device, *state.native_final, format);
+        state.final_pass =
+            std::make_unique<OcarinaFinalCopyPass>(state.device, state.scheduler, state.pool);
+    }
+    state.scheduler.RequestOutsideRenderPassOperationContext();
+    state.queue.Acquire(state.scheduler, 2);
+    state.queue.AddSampledImage(target, state.PointSampler());
+    state.queue.AddImage(*state.native_final_view);
+    state.final_pass->Record(state.scheduler, state.queue.UpdateData(), *state.native_final, extent,
+                             srgb);
+    state.scheduler.InvalidateState();
+}
+
+bool OcarinaUpscaler::Composite4k(VkImageView native_composite, u64 frame,
+                                  const Ocarina4kEncoding& encoding) {
     auto& state = *impl;
     if (state.composited_frame == frame) {
-        return;
+        return true;
+    }
+    if (!state.native_final_view || (encoding.pq && !state.reference_linear)) {
+        return false; // this frame's reference was saved for an sRGB frame
     }
     if (!state.composite_pass) {
         // Half floats, as the native scene: the presented frame can have 10 bits.
@@ -851,16 +959,29 @@ void OcarinaUpscaler::Composite4k(VkImageView native_composite, u64 frame) {
             state.device, state.scheduler, state.pool);
     }
     state.scheduler.RequestOutsideRenderPassOperationContext();
-    state.queue.Acquire(state.scheduler, 4);
+    static const bool show_native = [] {
+        const char* const value = std::getenv("EDEN_NX2_OOT_4K_COVERAGE");
+        return value != nullptr && value[0] == '1';
+    }();
+    state.queue.Acquire(state.scheduler, 6);
     const auto sampler = state.LinearSampler();
     state.queue.AddSampledImage(state.OutputView(), sampler);
     state.queue.AddSampledImage(*state.native_scene_view, sampler);
     state.queue.AddSampledImage(native_composite, sampler);
     state.queue.AddImage(*state.composite_view);
+    // Read only for HDR10; an sRGB frame binds the sRGB reference there.
+    state.queue.AddSampledImage(encoding.pq ? *state.native_linear_view : *state.native_scene_view,
+                                state.PointSampler());
+    state.queue.AddSampledImage(*state.native_final_view, sampler);
     state.composite_pass->Record(state.scheduler, state.queue.UpdateData(), *state.composite,
-                                 *this, frame);
+                                 *this, frame,
+                                 {.use_dlss = 1,
+                                  .pq = encoding.pq ? 1U : 0U,
+                                  .pq_scale = encoding.paper_white / 10000.0f,
+                                  .show_native = show_native ? 1U : 0U});
     state.scheduler.InvalidateState();
     state.composited_frame = frame;
+    return true;
 }
 
 void OcarinaUpscaler::SaveEffectsBase(VkImageView scene, VkExtent2D extent, u64 frame) {

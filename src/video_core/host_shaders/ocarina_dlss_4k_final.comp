@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D final_target;
+layout(binding = 1, rgba16f) uniform writeonly image2D final_copy;
+layout(push_constant) uniform Controls { uint encode_srgb; } controls;
+
+// The game's final pass result before its HUD, encoded as the presented image is (an sRGB
+// target samples linear, so it is encoded again).
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(pixel, imageSize(final_copy)))) {
+        return;
+    }
+    vec3 color = texelFetch(final_target, pixel, 0).rgb;
+    if (controls.encode_srgb != 0) {
+        color = max(color, vec3(0.0));
+        color = mix(1.055 * pow(color, vec3(1.0 / 2.4)) - 0.055,
+                    12.92 * color, lessThan(color, vec3(0.0031308)));
+    }
+    imageStore(final_copy, pixel, vec4(color, 1.0));
+}

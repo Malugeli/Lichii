@@ -491,6 +491,8 @@ private:
     u32 oot_jitter_phases{8}; ///< Halton sequence length for the last FSR frame's scale
     std::optional<u64> oot_4k_scene_frame;
     VkImage oot_4k_guest_present{};
+    bool oot_4k_pq{}; ///< the last 4K present was HDR10: save the scene reference unencoded too
+    bool oot_4k_final_saved{}; ///< the final pass result of oot_4k_guest_present was copied
     GPUVAddr oot_4k_guest_present_addr{};
     /// EDEN_NX2_OOT_4K_DIAG=1: the last draw into a 2560x1440 target, and the last of the final
     /// pass, since a 4K scene frame.
