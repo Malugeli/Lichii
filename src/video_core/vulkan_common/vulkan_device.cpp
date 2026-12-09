@@ -9,12 +9,16 @@
 #include <bitset>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <optional>
+#include <stop_token>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include "common/container/unordered_map.h"
 #include "common/container/unordered_set.h"
 #include <utility>
@@ -30,6 +34,7 @@
 #include <ranges>
 #include "common/settings.h"
 #include "common/settings_enums.h"
+#include "common/thread.h"
 #include "video_core/nx2_stutter_trace.h"
 #include "video_core/vulkan_common/nsight_aftermath_tracker.h"
 #include "video_core/vulkan_common/vma.h"
@@ -448,32 +453,350 @@ std::filesystem::path StaticPipelineCacheFilename() {
     return shader_dir / "vulkan_static_pipelines.bin";
 }
 
-// What a heap's allocations use. The driver also counts the space in VMA's blocks no allocation
-// uses, but freeing an image gives its share back only once its whole block is empty: the caches,
-// collecting until the usage dropped, evicted thousands of textures in a row without lowering it
-// (title 1).
-u64 AllocatedUsage(VkDeviceSize driver_usage, const VmaBudget& vma_budget) {
-    const VmaStatistics& statistics = vma_budget.statistics;
-    const u64 unused = statistics.blockBytes - statistics.allocationBytes;
-    return driver_usage - (std::min)(driver_usage, unused);
-}
+// Device memory blocks VMA frees are kept for its next blocks of the same shape, and a thread
+// makes a few ahead of need, so a burst of new images and buffers (an area's first frames) takes
+// blocks already made instead of waiting in vkAllocateMemory on the GPU thread (40-170 ms a call
+// in Ocarina's route). Only VMA's blocks qualify: device-local memory it never maps, without
+// dedicated or export info (memory made for one image or buffer can't hold another). Kept memory
+// is free memory to the caches (AllocatedUsage leaves it out): VMA takes it before the driver's.
+// An allocation the driver refuses gives all of it back and pauses the reserve for 30 s.
+// EDEN_NX2_MEMORY_RESERVE_MIB: the most kept (default 256, at most 1/32 of the device-local
+// heap; 0: off). EDEN_NX2_MEMORY_PREFILL: blocks of each shape made ahead (default 8), within
+// half of that.
+struct MemoryShape {
+    u32 type{};
+    VkDeviceSize size{};
+    VkMemoryAllocateFlags flags{};
+    bool operator==(const MemoryShape&) const = default;
+};
+
+struct MemoryReserve {
+    std::mutex mutex;
+    std::condition_variable_any refill_cv;
+    VkDevice device{};
+    std::array<bool, VK_MAX_MEMORY_TYPES> reusable_type{};
+    std::array<u32, VK_MAX_MEMORY_TYPES> type_heap{};
+    /// Kept bytes of each heap, read without the lock (AllocatedUsage).
+    std::array<std::atomic<u64>, VK_MAX_MEMORY_HEAPS> heap_bytes{};
+    u64 cap_bytes{};
+    u64 kept_bytes{};
+    u32 prefill_blocks{};
+    std::vector<std::pair<MemoryShape, VkDeviceMemory>> kept;
+    /// The reusable blocks VMA holds, with their shapes.
+    std::unordered_map<VkDeviceMemory, MemoryShape> live;
+    /// Shapes VMA made blocks in, the latest last: the ones made ahead.
+    std::vector<MemoryShape> shapes;
+    bool refill_wanted{};
+    std::chrono::steady_clock::time_point paused_until{};
+    // Since the last Nx2MemoryReserve line.
+    u64 hits{};
+    u64 misses{};
+    u64 keeps{};
+    u64 frees{};
+    u64 prefilled{};
+    u64 failures{};
+    u64 releases{};
+    std::jthread refill;
+};
+
+MemoryReserve g_reserve;
 
 // VMA's device memory calls, timed for EDEN_NX2_STUTTER_TRACE.
 PFN_vkAllocateMemory g_vma_allocate_memory{};
 PFN_vkFreeMemory g_vma_free_memory{};
+
+std::optional<MemoryShape> ReusableShape(VkDevice device, const VkMemoryAllocateInfo& info) {
+    if (g_reserve.cap_bytes == 0 || device != g_reserve.device ||
+        info.memoryTypeIndex >= VK_MAX_MEMORY_TYPES ||
+        !g_reserve.reusable_type[info.memoryTypeIndex] ||
+        info.allocationSize > g_reserve.cap_bytes / 4) {
+        return std::nullopt;
+    }
+    MemoryShape shape{.type = info.memoryTypeIndex, .size = info.allocationSize, .flags = 0};
+    for (auto* next = static_cast<const VkBaseInStructure*>(info.pNext); next != nullptr;
+         next = next->pNext) {
+        if (next->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO) {
+            const auto& flags_info = *reinterpret_cast<const VkMemoryAllocateFlagsInfo*>(next);
+            if ((flags_info.flags & VK_MEMORY_ALLOCATE_DEVICE_MASK_BIT) != 0) {
+                return std::nullopt;
+            }
+            shape.flags = flags_info.flags;
+        } else if (next->sType != VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT) {
+            return std::nullopt;
+        }
+    }
+    return shape;
+}
+
+void AddKeptLocked(const MemoryShape& shape, VkDeviceMemory memory) {
+    g_reserve.kept.emplace_back(shape, memory);
+    g_reserve.kept_bytes += shape.size;
+    g_reserve.heap_bytes[g_reserve.type_heap[shape.type]].fetch_add(shape.size,
+                                                                     std::memory_order_relaxed);
+}
+
+void RemoveKeptLocked(size_t index) {
+    const MemoryShape shape = g_reserve.kept[index].first;
+    g_reserve.kept.erase(g_reserve.kept.begin() + static_cast<std::ptrdiff_t>(index));
+    g_reserve.kept_bytes -= (std::min)(g_reserve.kept_bytes, u64{shape.size});
+    g_reserve.heap_bytes[g_reserve.type_heap[shape.type]].fetch_sub(shape.size,
+                                                                     std::memory_order_relaxed);
+}
+
+/// A kept block of the shape, or null.
+VkDeviceMemory TakeKeptMemory(const MemoryShape& shape) {
+    std::scoped_lock lock{g_reserve.mutex};
+    for (size_t index = g_reserve.kept.size(); index-- > 0;) {
+        if (g_reserve.kept[index].first == shape) {
+            const VkDeviceMemory memory = g_reserve.kept[index].second;
+            RemoveKeptLocked(index);
+            g_reserve.live.emplace(memory, shape);
+            ++g_reserve.hits;
+            g_reserve.refill_wanted = true;
+            g_reserve.refill_cv.notify_one();
+            return memory;
+        }
+    }
+    ++g_reserve.misses;
+    return VK_NULL_HANDLE;
+}
+
+/// Gives every kept block back to the driver; how many there were.
+size_t ReleaseKeptMemory(VkDevice device, bool pause) {
+    std::vector<std::pair<MemoryShape, VkDeviceMemory>> kept;
+    {
+        std::scoped_lock lock{g_reserve.mutex};
+        while (!g_reserve.kept.empty()) {
+            kept.push_back(g_reserve.kept.back());
+            RemoveKeptLocked(g_reserve.kept.size() - 1);
+        }
+        if (pause) {
+            g_reserve.paused_until = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+            ++g_reserve.releases;
+        }
+    }
+    for (const auto& entry : kept) {
+        g_vma_free_memory(device, entry.second, nullptr);
+    }
+    return kept.size();
+}
+
+VkResult AllocateDeviceMemory(VkDevice device, const VkMemoryAllocateInfo* allocate_info,
+                              const VkAllocationCallbacks* allocator, VkDeviceMemory* memory,
+                              const std::optional<MemoryShape>& shape) {
+    VkResult result = g_vma_allocate_memory(device, allocate_info, allocator, memory);
+    if ((result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY) &&
+        device == g_reserve.device && ReleaseKeptMemory(device, true) != 0) {
+        result = g_vma_allocate_memory(device, allocate_info, allocator, memory);
+    }
+    if (result == VK_SUCCESS && shape) {
+        std::scoped_lock lock{g_reserve.mutex};
+        g_reserve.live.emplace(*memory, *shape);
+        const auto it = std::ranges::find(g_reserve.shapes, *shape);
+        if (it != g_reserve.shapes.end()) {
+            g_reserve.shapes.erase(it);
+        }
+        g_reserve.shapes.push_back(*shape);
+        // VMA's first blocks of a type are smaller: only its recent shapes are made ahead.
+        constexpr size_t MaxShapes = 4;
+        if (g_reserve.shapes.size() > MaxShapes) {
+            g_reserve.shapes.erase(g_reserve.shapes.begin());
+        }
+        g_reserve.refill_wanted = true;
+        g_reserve.refill_cv.notify_one();
+    }
+    return result;
+}
+
+/// A block VMA frees: kept, in place of the longest kept ones when there is no room, else freed.
+bool KeepFreedMemory(VkDevice device, VkDeviceMemory memory) {
+    if (g_reserve.cap_bytes == 0 || device != g_reserve.device) {
+        return false;
+    }
+    std::vector<VkDeviceMemory> replaced;
+    {
+        std::scoped_lock lock{g_reserve.mutex};
+        const auto it = g_reserve.live.find(memory);
+        if (it == g_reserve.live.end()) {
+            return false;
+        }
+        const MemoryShape shape = it->second;
+        g_reserve.live.erase(it);
+        if (std::chrono::steady_clock::now() < g_reserve.paused_until) {
+            ++g_reserve.frees;
+            return false;
+        }
+        while (!g_reserve.kept.empty() &&
+               g_reserve.kept_bytes + shape.size > g_reserve.cap_bytes) {
+            replaced.push_back(g_reserve.kept.front().second);
+            RemoveKeptLocked(0);
+            ++g_reserve.frees;
+        }
+        AddKeptLocked(shape, memory);
+        ++g_reserve.keeps;
+    }
+    for (const VkDeviceMemory old_memory : replaced) {
+        g_vma_free_memory(device, old_memory, nullptr);
+    }
+    return true;
+}
+
+void RefillMemoryReserve(std::stop_token stop_token) {
+    Common::SetCurrentThreadName("MemoryReserve");
+    auto next_log = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+    std::unique_lock lock{g_reserve.mutex};
+    while (!stop_token.stop_requested()) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= next_log) {
+            next_log = now + std::chrono::seconds{10};
+            if (VideoCommon::StutterTrace::Enabled() &&
+                (g_reserve.hits | g_reserve.misses | g_reserve.keeps | g_reserve.frees |
+                 g_reserve.failures | g_reserve.releases) != 0) {
+                LOG_INFO(Render_Vulkan,
+                         "Nx2MemoryReserve last 10 s: hits={} misses={} keeps={} frees={} "
+                         "prefilled={} failures={} releases={} kept={} kept_mib={} shapes={}",
+                         g_reserve.hits, g_reserve.misses, g_reserve.keeps, g_reserve.frees,
+                         g_reserve.prefilled, g_reserve.failures, g_reserve.releases,
+                         g_reserve.kept.size(), g_reserve.kept_bytes >> 20,
+                         g_reserve.shapes.size());
+            }
+            g_reserve.hits = g_reserve.misses = g_reserve.keeps = g_reserve.frees = 0;
+            g_reserve.prefilled = g_reserve.failures = g_reserve.releases = 0;
+        }
+        // The latest shape short of its blocks, within half of the cap.
+        std::optional<MemoryShape> wanted;
+        if (now >= g_reserve.paused_until) {
+            for (auto it = g_reserve.shapes.rbegin(); it != g_reserve.shapes.rend(); ++it) {
+                if (g_reserve.kept_bytes + it->size > g_reserve.cap_bytes / 2) {
+                    continue;
+                }
+                const auto count = std::ranges::count_if(
+                    g_reserve.kept, [&](const auto& kept) { return kept.first == *it; });
+                if (static_cast<u64>(count) < g_reserve.prefill_blocks) {
+                    wanted = *it;
+                    break;
+                }
+            }
+        }
+        if (!wanted) {
+            g_reserve.refill_wanted = false;
+            g_reserve.refill_cv.wait_for(lock, stop_token, std::chrono::seconds{10},
+                                         [] { return g_reserve.refill_wanted; });
+            continue;
+        }
+        lock.unlock();
+        const VkMemoryAllocateFlagsInfo flags_info{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+            .pNext = nullptr,
+            .flags = wanted->flags,
+            .deviceMask = 0,
+        };
+        const VkMemoryAllocateInfo info{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .pNext = wanted->flags != 0 ? &flags_info : nullptr,
+            .allocationSize = wanted->size,
+            .memoryTypeIndex = wanted->type,
+        };
+        VkDeviceMemory memory{};
+        const VkResult result = g_vma_allocate_memory(g_reserve.device, &info, nullptr, &memory);
+        lock.lock();
+        if (result != VK_SUCCESS) {
+            ++g_reserve.failures;
+            g_reserve.paused_until = std::chrono::steady_clock::now() + std::chrono::seconds{30};
+            continue;
+        }
+        AddKeptLocked(*wanted, memory);
+        ++g_reserve.prefilled;
+    }
+}
+
+void InitMemoryReserve(VkDevice device, const VkPhysicalDeviceMemoryProperties& properties,
+                       u64 heap_size_limit) {
+    if (g_reserve.device != VkDevice{}) {
+        return; // Another device has it.
+    }
+    const auto env = [](const char* name, u64 fallback) {
+        const char* value = std::getenv(name);
+        return value != nullptr && value[0] != '\0' ? std::strtoull(value, nullptr, 10) : fallback;
+    };
+    u64 heap_size = 0;
+    for (u32 heap = 0; heap < properties.memoryHeapCount; ++heap) {
+        if ((properties.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0) {
+            heap_size = (std::max)(heap_size, u64{properties.memoryHeaps[heap].size});
+        }
+    }
+    if (heap_size_limit != 0) {
+        heap_size = (std::min)(heap_size, heap_size_limit);
+    }
+    const u64 cap = (std::min)(env("EDEN_NX2_MEMORY_RESERVE_MIB", 256) << 20, heap_size / 32);
+    if (cap == 0) {
+        return;
+    }
+    std::scoped_lock lock{g_reserve.mutex};
+    for (u32 type = 0; type < properties.memoryTypeCount; ++type) {
+        const VkMemoryPropertyFlags flags = properties.memoryTypes[type].propertyFlags;
+        g_reserve.reusable_type[type] =
+            (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0 &&
+            (flags & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT |
+                      VK_MEMORY_PROPERTY_PROTECTED_BIT)) == 0;
+        g_reserve.type_heap[type] = properties.memoryTypes[type].heapIndex;
+    }
+    g_reserve.device = device;
+    g_reserve.cap_bytes = cap;
+    g_reserve.prefill_blocks = static_cast<u32>((std::min)(env("EDEN_NX2_MEMORY_PREFILL", 8), u64{64}));
+    g_reserve.paused_until = {};
+    g_reserve.refill = std::jthread{RefillMemoryReserve};
+    LOG_INFO(Render_Vulkan, "Device memory reserve: up to {} MiB, {} blocks of each shape ahead",
+             cap >> 20, g_reserve.prefill_blocks);
+}
+
+/// Before the device goes (VMA's blocks are freed by then, kept or not).
+void ShutdownMemoryReserve(VkDevice device) {
+    if (g_reserve.device != device || device == VkDevice{}) {
+        return;
+    }
+    g_reserve.refill.request_stop();
+    if (g_reserve.refill.joinable()) {
+        g_reserve.refill.join();
+    }
+    ReleaseKeptMemory(device, false);
+    std::scoped_lock lock{g_reserve.mutex};
+    g_reserve.cap_bytes = 0;
+    g_reserve.device = VkDevice{};
+    g_reserve.live.clear();
+    g_reserve.shapes.clear();
+}
+
+// What a heap's allocations use. The driver also counts the space in VMA's blocks no allocation
+// uses, but freeing an image gives its share back only once its whole block is empty: the caches,
+// collecting until the usage dropped, evicted thousands of textures in a row without lowering it
+// (title 1). Nor the blocks the reserve keeps for VMA.
+u64 AllocatedUsage(VkDeviceSize driver_usage, const VmaBudget& vma_budget, size_t heap) {
+    const VmaStatistics& statistics = vma_budget.statistics;
+    const u64 unused = statistics.blockBytes - statistics.allocationBytes +
+                       g_reserve.heap_bytes[heap].load(std::memory_order_relaxed);
+    return driver_usage - (std::min)(driver_usage, unused);
+}
 
 VKAPI_ATTR VkResult VKAPI_CALL TimedAllocateMemory(VkDevice device,
                                                    const VkMemoryAllocateInfo* allocate_info,
                                                    const VkAllocationCallbacks* allocator,
                                                    VkDeviceMemory* memory) {
     using namespace VideoCommon::StutterTrace;
+    const std::optional<MemoryShape> shape = ReusableShape(device, *allocate_info);
+    if (shape) {
+        if (const VkDeviceMemory kept = TakeKeptMemory(*shape); kept != VK_NULL_HANDLE) {
+            *memory = kept;
+            return VK_SUCCESS;
+        }
+    }
     if (!Enabled() || t_thread != static_cast<size_t>(Thread::Back)) {
         const SiteScope site{Site::MemoryAllocate};
-        return g_vma_allocate_memory(device, allocate_info, allocator, memory);
+        return AllocateDeviceMemory(device, allocate_info, allocator, memory, shape);
     }
     const auto start = std::chrono::steady_clock::now();
     const u64 start_ticks = SiteScope::Now();
-    const VkResult result = g_vma_allocate_memory(device, allocate_info, allocator, memory);
+    const VkResult result = AllocateDeviceMemory(device, allocate_info, allocator, memory, shape);
     const u64 end_ticks = SiteScope::Now();
     const auto elapsed = std::chrono::steady_clock::now() - start;
     AddSite(Site::MemoryAllocate, start_ticks, end_ticks);
@@ -484,10 +807,10 @@ VKAPI_ATTR VkResult VKAPI_CALL TimedAllocateMemory(VkDevice device,
             dedicated_info |= next->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
         }
         LOG_INFO(Render_Vulkan,
-                 "GPUBack vkAllocateMemory: ms={:.2f} bytes={} memory_type={} dedicated_info={} result={}",
+                 "GPUBack vkAllocateMemory: ms={:.2f} bytes={} memory_type={} dedicated_info={} result={} reusable={}",
                  std::chrono::duration<double, std::milli>(elapsed).count(),
                  allocate_info->allocationSize, allocate_info->memoryTypeIndex, dedicated_info,
-                 static_cast<int>(result));
+                 static_cast<int>(result), shape.has_value());
     }
     return result;
 }
@@ -495,6 +818,9 @@ VKAPI_ATTR VkResult VKAPI_CALL TimedAllocateMemory(VkDevice device,
 VKAPI_ATTR void VKAPI_CALL TimedFreeMemory(VkDevice device, VkDeviceMemory memory,
                                            const VkAllocationCallbacks* allocator) {
     using namespace VideoCommon::StutterTrace;
+    if (KeepFreedMemory(device, memory)) {
+        return;
+    }
     const SiteScope site{Site::MemoryFree};
     g_vma_free_memory(device, memory, allocator);
 }
@@ -1065,6 +1391,7 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
             }
         }
     }
+    InitMemoryReserve(*logical, physical.GetMemoryProperties().memoryProperties, heap_size_limit);
     const VmaAllocatorCreateInfo allocator_info{
             .flags = flags,
             .physicalDevice = physical,
@@ -1111,6 +1438,7 @@ Device::~Device() {
         }
     }
     vmaDestroyAllocator(allocator);
+    ShutdownMemoryReserve(*logical);
 }
 
 VideoCommon::Fsr4PortDevice Device::Fsr4PortDevice() const {
@@ -2583,7 +2911,7 @@ u64 Device::GetDeviceMemoryUsage() const {
     }
     u64 result{};
     for (const size_t heap : valid_heap_memory) {
-        result += AllocatedUsage(budget.heapUsage[heap], heap_budgets[heap]);
+        result += AllocatedUsage(budget.heapUsage[heap], heap_budgets[heap], heap);
     }
     return result;
 }
@@ -2631,7 +2959,7 @@ u64 Device::GetDeviceHeapMemoryBudget() const {
     }
     for (const size_t heap : valid_heap_memory) {
         if (heap != main_heap) {
-            result += AllocatedUsage(budget.heapUsage[heap], heap_budgets[heap]);
+            result += AllocatedUsage(budget.heapUsage[heap], heap_budgets[heap], heap);
         }
     }
     return result;
