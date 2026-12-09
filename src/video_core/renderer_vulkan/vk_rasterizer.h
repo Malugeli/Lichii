@@ -260,6 +260,8 @@ private:
     void PostCheckedFence(VideoCommon::GpuSplit::PostedOp kind, Op&& op);
     /// The back: a report since the last lent fence owes the query sync (PostFence).
     bool fence_query_owed{};
+    /// EDEN_NX2_QUERY_SYNC_DEFER: a wait for idle left Z-pass value syncs pending.
+    bool query_sync_deferred{};
     /// The back (EDEN_NX2_RENDER_PAYLOAD_E): the host syncs of the payload releases it wrote, in
     /// stream order, until a lent call hands them to the query cache (LendEnter).
     struct PayloadSync {
@@ -288,6 +290,8 @@ private:
     [[nodiscard]] bool QuerySyncOwed() const;
     /// The back, lending a fence: GPURender syncs everything pending there.
     void NoteSyncLent();
+    /// Runs the Z-pass value syncs a wait for idle left pending (EDEN_NX2_QUERY_SYNC_DEFER).
+    void FlushDeferredQuerySync();
     /// EDEN_NX2_RENDER_POST_FENCE_REPORT: posts a fence-flagged payload report as a fence, its
     /// value's host sync before it. False when it has to be lent.
     bool PostFenceReport(GPUVAddr gpu_addr, VideoCommon::QueryPropertiesFlags flags, u32 payload,
@@ -483,6 +487,14 @@ private:
     u32 oot_jitter_phases{8}; ///< Halton sequence length for the last FSR frame's scale
     std::optional<u64> oot_4k_scene_frame;
     VkImage oot_4k_guest_present{};
+    /// EDEN_NX2_OOT_4K_DIAG=1: the last draw of a 4K scene frame into a 2560x1440 target.
+    struct Oot4kLastDraw {
+        u64 frame{};
+        u64 vertex{};
+        u64 fragment{};
+        VkImage image{};
+        u32 format{};
+    } oot_4k_last_draw;
     std::optional<u64> oot_effects_frame;
     GPUVAddr oot_effects_address{};
     VideoCommon::ImageViewId oot_effects_view{};

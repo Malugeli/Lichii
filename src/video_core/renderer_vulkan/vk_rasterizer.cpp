@@ -411,6 +411,16 @@ void RecordDispatchBarrier(vk::CommandBuffer cmdbuf) {
                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                            0, READ_BARRIER);
 }
+
+/// EDEN_NX2_OOT_4K_DIAG=1: log why Ocarina's temporal 4K result is or isn't presented.
+bool Oot4kDiag() {
+    static const bool enabled = [] {
+        const char* const value = std::getenv("EDEN_NX2_OOT_4K_DIAG");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled;
+}
+
 } // Anonymous namespace
 
 /// Reads back the mesh emulation's output for the probe frame and logs how many primitives of
@@ -1843,6 +1853,22 @@ void RasterizerVulkan::NoteOcarinaDraw(const GraphicsPipeline& pipeline) {
     constexpr u64 final_vertex = 0x16aff33d999f993fULL;
     constexpr u64 final_fragment = 0x52402d8e8ab55263ULL;
     const auto& hashes = pipeline.ShaderHashes();
+    if (Oot4kDiag() && oot_4k_scene_frame == render_trace_frame) {
+        if (const auto target_id = texture_cache.GetRenderTargets().color_buffer_ids[0]) {
+            const auto& target = texture_cache.GetImageView(target_id);
+            if (target.size.width == 2560 && target.size.height == 1440) {
+                const auto vertex = std::ranges::find_if(hashes.begin(), hashes.end() - 1,
+                                                         [](u64 hash) { return hash != 0; });
+                oot_4k_last_draw = {
+                    .frame = render_trace_frame,
+                    .vertex = vertex != hashes.end() - 1 ? *vertex : 0,
+                    .fragment = hashes[5],
+                    .image = target.ImageHandle(),
+                    .format = static_cast<u32>(target.format),
+                };
+            }
+        }
+    }
     if (oot_4k_scene_frame == render_trace_frame && hashes[5] == final_fragment &&
         std::ranges::find(hashes, final_vertex) != hashes.end()) {
         const auto target_id = texture_cache.GetRenderTargets().color_buffer_ids[0];
@@ -2090,6 +2116,16 @@ bool RasterizerVulkan::QuerySyncOwed() const {
         return fence_query_owed;
     }
     return query_sync_lent_only || GpuSplit::Get().QuerySyncStopped();
+}
+
+void RasterizerVulkan::FlushDeferredQuerySync() {
+    if (!std::exchange(query_sync_deferred, false)) {
+        return;
+    }
+    // Before the fence or flush: its commit (or a skipped empty fence) finds the values in the
+    // buffers, as when the wait for idle synced them. The post barrier makes them visible.
+    Scheduler::CountWaitForIdle("Deferred Z-pass syncs run", std::source_location::current());
+    query_cache.NotifyWFI();
 }
 
 void RasterizerVulkan::NoteSyncLent() {
@@ -5341,6 +5377,7 @@ void RasterizerVulkan::SignalFence(std::function<void()>&& func) {
         NoteSyncLent();
     }
     RENDER_LEND(SignalFence(std::move(func)))
+    FlushDeferredQuerySync();
     VideoCommon::Nx2FastDraw::NoteSync();
     fence_manager.SignalFence(std::move(func));
 }
@@ -5362,6 +5399,7 @@ void RasterizerVulkan::SignalSyncPoint(u32 value) {
         NoteSyncLent();
     }
     RENDER_LEND(SignalSyncPoint(value))
+    FlushDeferredQuerySync();
     VideoCommon::Nx2FastDraw::NoteSync();
     fence_manager.SignalSyncPoint(value);
 }
@@ -5377,6 +5415,7 @@ void RasterizerVulkan::SignalReference() {
         NoteSyncLent();
     }
     RENDER_LEND(SignalReference())
+    FlushDeferredQuerySync();
     VideoCommon::Nx2FastDraw::NoteSync();
     fence_manager.SignalReference();
 }
@@ -5397,6 +5436,9 @@ void RasterizerVulkan::ReleaseFences(bool force) {
         NoteSyncLent();
     }
     RENDER_LEND(ReleaseFences(force))
+    if (force) {
+        FlushDeferredQuerySync();
+    }
     fence_manager.WaitPendingFences(force);
 }
 
@@ -5427,6 +5469,7 @@ void RasterizerVulkan::FlushQueryResults(DAddr addr, u64 size) {
         return;
     }
     RENDER_LEND(FlushQueryResults(addr, size))
+    FlushDeferredQuerySync();
     if (addr == 0 || size == 0 || !query_cache.SemiFlushRegion(addr, size)) {
         return;
     }
@@ -5504,7 +5547,31 @@ void RasterizerVulkan::WaitForIdle() {
     }
 
     const bool molten_defer = device.IsMoltenVK() && scheduler.IsRenderPassActive();
-    const bool synced_queries = query_cache.NotifyWFI(!molten_defer);
+    // EDEN_NX2_QUERY_SYNC_DEFER=1: when Z-pass report values are the only syncs pending and a
+    // render pass is active, they stay pending instead of ending the pass here: the next wait for
+    // idle outside a pass, any other sync (payloads, transform feedback) a later wait runs, the
+    // next fence, sync point, reference or forced release, and a query results flush for the CPU
+    // write them (FlushDeferredQuerySync), all in report order. A shader or copy that reads a
+    // report's memory in between reads the earlier value: frame dumps must prove the image.
+    static const bool query_defer = [] {
+        const char* const value = std::getenv("EDEN_NX2_QUERY_SYNC_DEFER");
+        return value != nullptr && value[0] == '1';
+    }();
+    bool synced_queries = false;
+    if (query_defer && !molten_defer && !VideoCommon::GpuSplit::QuerySyncEnabled() &&
+        scheduler.IsRenderPassActive() &&
+        query_cache.PendingSyncOnlyIn(VideoCommon::QueryType::ZPassPixelCount64)) {
+        if (!query_sync_deferred) {
+            Scheduler::CountWaitForIdle("Z-pass syncs left to a later sync point",
+                                        std::source_location::current());
+        }
+        query_sync_deferred = true;
+    } else {
+        synced_queries = query_cache.NotifyWFI(!molten_defer);
+        if (synced_queries) {
+            query_sync_deferred = false;
+        }
+    }
 
     if (molten_defer) {
         scheduler.DeferFragmentBarrier();
@@ -6689,6 +6756,25 @@ std::optional<FramebufferTextureInfo> RasterizerVulkan::AccelerateDisplay(
     info.scaled_width = scaled ? resolution.ScaleUp(info.width) : info.width;
     info.scaled_height = scaled ? resolution.ScaleUp(info.height) : info.height;
     info.anti_aliased = oot_dlss_frame == render_trace_frame && !oot_live_dlss->EvaluationFailed();
+    if (Oot4kDiag() && oot_live_dlss && oot_dlss_frame && render_trace_frame - *oot_dlss_frame < 4) {
+        // Why the temporal upscaler's 4K result is (not) presented: every condition below.
+        static u64 diag_count{};
+        if (diag_count++ % 120 == 0) {
+            LOG_INFO(Render_Vulkan,
+                     "Ocarina 4K present check frame={} scene_frame={} dlss_frame={} "
+                     "guest_present={} present_image_match={} size={}x{} scaled={} format={} "
+                     "eval_failed={} dumping={} last_1440p_draw: frame={} vs={:016x} fs={:016x} "
+                     "image_match={} format={}",
+                     render_trace_frame,
+                     oot_4k_scene_frame ? static_cast<s64>(*oot_4k_scene_frame) : -1,
+                     *oot_dlss_frame, oot_4k_guest_present != VK_NULL_HANDLE,
+                     info.image == oot_4k_guest_present, info.width, info.height, scaled,
+                     static_cast<u32>(image_view->format), oot_live_dlss->EvaluationFailed(),
+                     frame_dump.Capturing(), oot_4k_last_draw.frame, oot_4k_last_draw.vertex,
+                     oot_4k_last_draw.fragment, oot_4k_last_draw.image == info.image,
+                     oot_4k_last_draw.format);
+        }
+    }
     if (oot_4k_scene_frame == render_trace_frame && info.image &&
         info.image == oot_4k_guest_present && info.image_view &&
         info.width == 2560 && info.height == 1440 && !scaled &&
