@@ -35,6 +35,7 @@ struct TICEntry;
 
 namespace VideoCommon::OotNetwork {
 struct BypassState;
+struct TemporalSkipState;
 }
 
 namespace VideoCore {
@@ -369,6 +370,12 @@ public:
     /// State of the Ocarina of Time anti-aliasing network bypass (oot_network.h), or null when
     /// this backend cannot bypass it or NVIDIA DLSS replaces the same output pass.
     [[nodiscard]] virtual VideoCommon::OotNetwork::BypassState* OotNetworkBypass() {
+        return nullptr;
+    }
+
+    /// EDEN_NX2_OOT_FSR_SKIP_NETWORK: the state for skipping the network's passes while the
+    /// temporal upscaler replaces its output pass, or null when that can't apply now.
+    [[nodiscard]] virtual VideoCommon::OotNetwork::TemporalSkipState* OotTemporalNetworkSkip() {
         return nullptr;
     }
 

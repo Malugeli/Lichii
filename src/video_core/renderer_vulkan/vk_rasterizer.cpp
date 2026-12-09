@@ -421,6 +421,57 @@ bool Oot4kDiag() {
     return enabled;
 }
 
+/// The game's final pass, which draws the image Ocarina presents (1.1.1; also in the 2.0.0
+/// pipeline caches). EDEN_NX2_OOT_4K_FINAL=<vertex hex>:<fragment hex> adds one more pair, for a
+/// version whose final pass compiles to other programs (EDEN_NX2_OOT_4K_DIAG logs the last
+/// draw into a 2560x1440 target).
+bool IsOcarinaFinalPass(const std::array<u64, 6>& hashes) {
+    constexpr u64 final_vertex = 0x16aff33d999f993fULL;
+    constexpr u64 final_fragment = 0x52402d8e8ab55263ULL;
+    static const std::pair<u64, u64> extra = [] {
+        const char* const value = std::getenv("EDEN_NX2_OOT_4K_FINAL");
+        if (value == nullptr) {
+            return std::pair<u64, u64>{};
+        }
+        char* end = nullptr;
+        const u64 vertex = std::strtoull(value, &end, 16);
+        const u64 fragment = end != nullptr && *end == ':' ? std::strtoull(end + 1, nullptr, 16) : 0;
+        return std::pair{vertex, fragment};
+    }();
+    const auto has = [&hashes](u64 vertex, u64 fragment) {
+        return vertex != 0 && fragment != 0 && hashes[5] == fragment &&
+               std::ranges::find(hashes, vertex) != hashes.end();
+    };
+    return has(final_vertex, final_fragment) || has(extra.first, extra.second);
+}
+
+/// EDEN_NX2_OOT_4K_MATCH: which of the 4K present's checks to loosen, for a diagnosed mismatch
+/// only (each changes what is presented, so prove it with a frame dump or screenshot):
+/// `addr` matches the final pass's target and the presented image by GPU address instead of
+/// VkImage (the texture cache keeping an sRGB and a UNORM image of the same memory), `srgb`
+/// also takes a UNORM final pass target (the presented image stays UNORM: the composite samples
+/// it without sRGB decoding), `frame` takes a present one frame after the upscale (a frame tick
+/// between the game's final pass and the present).
+struct Oot4kMatch {
+    bool addr{};
+    bool srgb{};
+    bool frame{};
+};
+const Oot4kMatch& Oot4kLoosened() {
+    static const Oot4kMatch match = [] {
+        Oot4kMatch result;
+        const char* const value = std::getenv("EDEN_NX2_OOT_4K_MATCH");
+        if (value != nullptr) {
+            const std::string_view list{value};
+            result.addr = list.find("addr") != std::string_view::npos;
+            result.srgb = list.find("srgb") != std::string_view::npos;
+            result.frame = list.find("frame") != std::string_view::npos;
+        }
+        return result;
+    }();
+    return match;
+}
+
 } // Anonymous namespace
 
 /// Reads back the mesh emulation's output for the probe frame and logs how many primitives of
@@ -1850,33 +1901,45 @@ void RasterizerVulkan::PrepareDraw(bool is_indexed, Func&& draw_func, bool is_in
 }
 
 void RasterizerVulkan::NoteOcarinaDraw(const GraphicsPipeline& pipeline) {
-    constexpr u64 final_vertex = 0x16aff33d999f993fULL;
-    constexpr u64 final_fragment = 0x52402d8e8ab55263ULL;
+    using VideoCore::Surface::PixelFormat;
     const auto& hashes = pipeline.ShaderHashes();
-    if (Oot4kDiag() && oot_4k_scene_frame == render_trace_frame) {
+    const bool final_pass = IsOcarinaFinalPass(hashes);
+    if (Oot4kDiag() && oot_4k_scene_frame) {
         if (const auto target_id = texture_cache.GetRenderTargets().color_buffer_ids[0]) {
             const auto& target = texture_cache.GetImageView(target_id);
             if (target.size.width == 2560 && target.size.height == 1440) {
                 const auto vertex = std::ranges::find_if(hashes.begin(), hashes.end() - 1,
                                                          [](u64 hash) { return hash != 0; });
-                oot_4k_last_draw = {
+                const Oot4kLastDraw draw{
                     .frame = render_trace_frame,
                     .vertex = vertex != hashes.end() - 1 ? *vertex : 0,
                     .fragment = hashes[5],
                     .image = target.ImageHandle(),
+                    .gpu_addr = target.gpu_addr,
                     .format = static_cast<u32>(target.format),
+                    .upscale = oot_4k_upscales,
                 };
+                oot_4k_last_draw = draw;
+                if (final_pass) {
+                    oot_4k_final_draw = draw;
+                }
             }
+        } else if (final_pass) {
+            oot_4k_final_draw = {.frame = render_trace_frame, .upscale = oot_4k_upscales};
         }
     }
-    if (oot_4k_scene_frame == render_trace_frame && hashes[5] == final_fragment &&
-        std::ranges::find(hashes, final_vertex) != hashes.end()) {
+    const bool scene_frame =
+        oot_4k_scene_frame && (*oot_4k_scene_frame == render_trace_frame ||
+                               (Oot4kLoosened().frame && *oot_4k_scene_frame + 1 == render_trace_frame));
+    if (scene_frame && final_pass) {
         const auto target_id = texture_cache.GetRenderTargets().color_buffer_ids[0];
         if (target_id) {
             const auto& target = texture_cache.GetImageView(target_id);
-            if (target.size.width == 2560 && target.size.height == 1440 &&
-                target.format == VideoCore::Surface::PixelFormat::A8B8G8R8_SRGB) {
+            const bool format_ok = target.format == PixelFormat::A8B8G8R8_SRGB ||
+                                   (Oot4kLoosened().srgb && target.format == PixelFormat::A8B8G8R8_UNORM);
+            if (target.size.width == 2560 && target.size.height == 1440 && format_ok) {
                 oot_4k_guest_present = target.ImageHandle();
+                oot_4k_guest_present_addr = target.gpu_addr;
             }
         }
     }
@@ -2885,6 +2948,49 @@ void RasterizerVulkan::DrawIndirect() {
         }
     }, true);
     buffer_cache.SetDrawIndirect(nullptr);
+}
+
+VideoCommon::OotNetwork::TemporalSkipState* RasterizerVulkan::OotTemporalNetworkSkip() {
+    // EDEN_NX2_OOT_FSR_SKIP_NETWORK=1: the network's passes feed only the output pass, which the
+    // temporal upscaler replaces with its own result from the scene, depth and camera. Only while
+    // it really produces frames, and never while a frame dump captures (that disables the
+    // replacement, so the game's output pass needs the network).
+    static const bool enabled = [] {
+        const char* const value = std::getenv("EDEN_NX2_OOT_FSR_SKIP_NETWORK");
+        return value != nullptr && value[0] == '1';
+    }();
+    if (!enabled) {
+        return nullptr;
+    }
+    const bool failed = oot_live_dlss && oot_live_dlss->EvaluationFailed();
+    if (frame_dump.Capturing() ||
+        !VideoCommon::OotNetwork::UpscaleRanRecently(OcarinaTemporalEnabled(),
+                                                     oot_live_dlss != nullptr, failed,
+                                                     oot_dlss_frame.value_or(0),
+                                                     render_trace_frame)) {
+        oot_temporal_skip.skipping.store(false, std::memory_order_relaxed);
+        return nullptr;
+    }
+    return &oot_temporal_skip;
+}
+
+void RasterizerVulkan::NoteOcarinaOutputPass(bool replaced) {
+    auto& skip = oot_temporal_skip;
+    if (replaced) {
+        skip.replaced.fetch_add(1, std::memory_order_relaxed);
+        skip.declined.store(false, std::memory_order_relaxed);
+        return;
+    }
+    skip.declined.store(true, std::memory_order_relaxed);
+    if (skip.skipping.exchange(false, std::memory_order_relaxed)) {
+        // The game's output pass reads this frame's network result, which was not computed: a
+        // wrong frame. The next prepass runs the network again (declined).
+        ++oot_temporal_skip_wrong;
+        LOG_WARNING(Render_Vulkan,
+                    "Ocarina of Time: the game's output pass ran on a skipped network, frame {} "
+                    "({} so far)",
+                    render_trace_frame, oot_temporal_skip_wrong);
+    }
 }
 
 VideoCommon::OotNetwork::BypassState* RasterizerVulkan::OotNetworkBypass() {
@@ -3925,12 +4031,15 @@ void RasterizerVulkan::DispatchCompute() {
     };
     const auto indirect_address = kepler_compute->GetIndirectComputeAddress();
     const auto list_slot = kepler_compute->GetIndirectListSlot();
-    const bool can_replace =
+    const bool upscale_pass =
         OcarinaTemporalEnabled() &&
         VideoCommon::FindOcarinaUpscalePass(native_key, pipeline->ShaderHash()) !=
-            VideoCommon::OcarinaUpscalePass::None &&
-        pipeline->CanReplaceOcarinaUpscale() && !indirect_address && !list_slot &&
-        !frame_dump.Capturing();
+            VideoCommon::OcarinaUpscalePass::None;
+    const bool can_replace = upscale_pass && pipeline->CanReplaceOcarinaUpscale() &&
+                             !indirect_address && !list_slot && !frame_dump.Capturing();
+    if (upscale_pass && !can_replace) {
+        NoteOcarinaOutputPass(false);
+    }
     // Until a dispatch overwrites the scene, each direct one binds only after the effects are
     // marked. The indirect path records its bind at once.
     const bool marking_effects = oot_effects_frame == render_trace_frame &&
@@ -4098,6 +4207,9 @@ void RasterizerVulkan::DispatchCompute() {
         can_replace && !byte_addressed_shadow && TryOcarinaUpscale(*pipeline, native_key, true)
             ? oot_live_dlss.get()
             : nullptr;
+    if (can_replace) {
+        NoteOcarinaOutputPass(replacement != nullptr);
+    }
     if (!replacement) {
         scheduler.TraceComputePipeline(pipeline->ShaderHash());
     }
@@ -6263,6 +6375,8 @@ bool RasterizerVulkan::TryOcarinaUpscale(const ComputePipeline& pipeline, u64 na
             oot_live_dlss->SaveSceneReference(scene_reference);
             oot_4k_scene_frame = render_trace_frame;
             oot_4k_guest_present = VK_NULL_HANDLE;
+            oot_4k_guest_present_addr = 0;
+            ++oot_4k_upscales;
         }
         oot_dlss_frame = render_trace_frame;
         // AMD's jitter phase count for FSR: 8 * (output / render width)^2, so 18 for 1440p -> 4K
@@ -6763,20 +6877,32 @@ std::optional<FramebufferTextureInfo> RasterizerVulkan::AccelerateDisplay(
             LOG_INFO(Render_Vulkan,
                      "Ocarina 4K present check frame={} scene_frame={} dlss_frame={} "
                      "guest_present={} present_image_match={} size={}x{} scaled={} format={} "
-                     "eval_failed={} dumping={} last_1440p_draw: frame={} vs={:016x} fs={:016x} "
-                     "image_match={} format={}",
+                     "eval_failed={} dumping={} present_addr={:#x} upscales={} | last_1440p_draw: "
+                     "frame={} vs={:016x} fs={:016x} image_match={} addr={:#x} format={} "
+                     "upscale={} | final_pass_draw: frame={} image_match={} addr={:#x} format={} "
+                     "upscale={}",
                      render_trace_frame,
                      oot_4k_scene_frame ? static_cast<s64>(*oot_4k_scene_frame) : -1,
                      *oot_dlss_frame, oot_4k_guest_present != VK_NULL_HANDLE,
                      info.image == oot_4k_guest_present, info.width, info.height, scaled,
                      static_cast<u32>(image_view->format), oot_live_dlss->EvaluationFailed(),
-                     frame_dump.Capturing(), oot_4k_last_draw.frame, oot_4k_last_draw.vertex,
-                     oot_4k_last_draw.fragment, oot_4k_last_draw.image == info.image,
-                     oot_4k_last_draw.format);
+                     frame_dump.Capturing(), image_view->gpu_addr, oot_4k_upscales,
+                     oot_4k_last_draw.frame, oot_4k_last_draw.vertex, oot_4k_last_draw.fragment,
+                     oot_4k_last_draw.image == info.image, oot_4k_last_draw.gpu_addr,
+                     oot_4k_last_draw.format, oot_4k_last_draw.upscale, oot_4k_final_draw.frame,
+                     oot_4k_final_draw.image == info.image, oot_4k_final_draw.gpu_addr,
+                     oot_4k_final_draw.format, oot_4k_final_draw.upscale);
         }
     }
-    if (oot_4k_scene_frame == render_trace_frame && info.image &&
-        info.image == oot_4k_guest_present && info.image_view &&
+    const bool oot_4k_frame =
+        oot_4k_scene_frame && (*oot_4k_scene_frame == render_trace_frame ||
+                               (Oot4kLoosened().frame && *oot_4k_scene_frame + 1 == render_trace_frame));
+    const bool oot_4k_image =
+        info.image == oot_4k_guest_present ||
+        (Oot4kLoosened().addr && oot_4k_guest_present_addr != 0 &&
+         image_view->gpu_addr == oot_4k_guest_present_addr);
+    if (oot_4k_frame && info.image && oot_4k_guest_present != VK_NULL_HANDLE && oot_4k_image &&
+        info.image_view &&
         info.width == 2560 && info.height == 1440 && !scaled &&
         image_view->format == VideoCore::Surface::PixelFormat::A8B8G8R8_UNORM &&
         !oot_live_dlss->EvaluationFailed() && !frame_dump.Capturing()) {
