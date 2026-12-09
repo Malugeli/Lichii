@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <climits>
 #include <mutex>
 
@@ -118,6 +119,7 @@ private:
     void ReleaseIdleBuffers();
 
     void ReleaseLevel(StagingBuffersCache& cache, size_t log2);
+    void LogTrace();
     [[nodiscard]] u64 Now() const noexcept;
     [[nodiscard]] bool IsFree(u64 tick) const noexcept;
 
@@ -142,6 +144,22 @@ private:
     size_t current_delete_level = 0;
     u64 buffer_index = 0;
     u64 unique_ids{};
+
+    /// Idle upload buffers kept across sweeps while the cache holds at most this (bytes).
+    u64 keep_bytes{};
+
+    /// EDEN_NX2_STUTTER_TRACE counts since the last Nx2StagingPool line.
+    struct TraceCounts {
+        u64 stream;       ///< Upload requests the stream buffer served
+        u64 spill_busy;   ///< ... that found its regions still in use
+        u64 spill_large;  ///< ... larger than a region
+        u64 reuse;        ///< Separate buffers handed out again
+        u64 create;       ///< Upload buffers created (memory allocated)
+        u64 create_bytes;
+        u64 create_other; ///< Download and device-local buffers created
+        u64 freed;        ///< Idle upload buffers destroyed by the sweep
+    } trace{};
+    std::chrono::steady_clock::time_point next_trace_log{};
 };
 
 } // namespace Vulkan
