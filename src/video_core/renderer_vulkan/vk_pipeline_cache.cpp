@@ -5081,6 +5081,62 @@ void PipelineCache::LoadPipelinesV2(u64 title_id,
     for (const CacheV2::LogRecord& record : relinked_records) {
         plan.push_back(&record);
     }
+    // EDEN_NX2_IMPORT_RECORDS=<log>[;<log>...] (experiment): the graphics and compute records of
+    // other sessions' v2 logs of this title that this log lacks are written to it and planned as
+    // its own, and their graphics pipelines are built at boot like the used ones: a record set
+    // from other play covers the states a first visit would otherwise build at its first draw.
+    // The jobs below read the payloads from imported_logs, which outlive them.
+    std::vector<CacheV2::LogFile> imported_logs;
+    std::vector<CacheV2::LogRecord> imported_records;
+    std::unordered_set<u64> imported_graphics;
+    if (const char* const import = std::getenv("EDEN_NX2_IMPORT_RECORDS");
+        import != nullptr && !stop_loading.stop_requested()) {
+        std::unordered_set<u64> present;
+        for (const CacheV2::LogRecord& record : log->parsed.live) {
+            present.insert(record.key ^ (static_cast<u64>(record.kind) << 56));
+        }
+        const std::string_view list{import};
+        size_t begin = 0;
+        while (begin <= list.size()) {
+            const size_t end = std::min(list.find(';', begin), list.size());
+            const std::filesystem::path path{std::string{list.substr(begin, end - begin)}};
+            begin = end + 1;
+            if (path.empty()) {
+                continue;
+            }
+            CacheV2::LogFile& file = imported_logs.emplace_back(CacheV2::ReadLogFile(path));
+            size_t graphics = 0;
+            size_t compute = 0;
+            for (const CacheV2::LogRecord& record : file.parsed.live) {
+                if (record.kind != RecordKind::Graphics && record.kind != RecordKind::Compute) {
+                    continue;
+                }
+                if (!present.insert(record.key ^ (static_cast<u64>(record.kind) << 56)).second) {
+                    continue;
+                }
+                cache_v2->Writer().Append(record.kind, record.key, record.payload);
+                // Offset 0: a prebuild job takes the payload with it instead of reading the file
+                imported_records.push_back({.kind = record.kind,
+                                            .flags = 0,
+                                            .key = record.key,
+                                            .offset = 0,
+                                            .payload = record.payload});
+                if (record.kind == RecordKind::Graphics) {
+                    imported_graphics.insert(record.key);
+                    ++graphics;
+                } else {
+                    ++compute;
+                }
+            }
+            LOG_INFO(Render_Vulkan,
+                     "IMPORT RECORDS {}: {} live records, {} graphics and {} compute records new "
+                     "to this log",
+                     path.string(), file.parsed.live.size(), graphics, compute);
+        }
+    }
+    for (const CacheV2::LogRecord& record : imported_records) {
+        plan.push_back(&record);
+    }
     if (std::getenv("EDEN_NX2_PREDICT_SPIRV") != nullptr && !stop_loading.stop_requested()) {
         PredictGraphicsSpirv(plan, *log);
     }
@@ -5195,6 +5251,11 @@ void PipelineCache::LoadPipelinesV2(u64 title_id,
         }
         if (!build_at_boot) {
             ++skipped_pipelines;
+            continue;
+        }
+        if (imported_graphics.contains(record.key)) {
+            ++queued_graphics;
+            boot_graphics.emplace_back(index, *key);
             continue;
         }
         const auto used_age = used_pipelines.find(hash);
