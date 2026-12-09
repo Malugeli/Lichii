@@ -3,6 +3,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdlib>
 #include <span>
 #include <vector>
 
@@ -27,6 +28,15 @@ inline std::vector<u32> EmitPipelineShader(const Shader::Profile& profile,
         routed_profile = profile;
         routed_profile.route_single_candidates = true;
         used = &routed_profile;
+    }
+    // EDEN_NX2_FAST_LINK_DESCRIBE=1 (diagnostic): which demoting fragment programs end their
+    // demoted invocations in the epilogue
+    static const bool describe = std::getenv("EDEN_NX2_FAST_LINK_DESCRIBE") != nullptr;
+    if (describe && program.stage == Shader::Stage::Fragment &&
+        program.info.uses_demote_to_helper_invocation) {
+        const char* const blocker{Shader::Backend::SPIRV::DeferredDemoteBlocker(*used, program)};
+        LOG_INFO(Render_Vulkan, "FAST LINK DEMOTE fs={:016x} deferred={} reason={}", shader_hash,
+                 blocker == nullptr, blocker != nullptr ? blocker : "-");
     }
     std::vector<u32> code{
         Shader::Backend::SPIRV::EmitSPIRV(*used, runtime_info, program, binding)};

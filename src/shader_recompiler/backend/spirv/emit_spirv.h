@@ -41,6 +41,11 @@ constexpr u32 MESH_EMULATION_BASE_OFFSET =
     return EmitSPIRV(profile, {}, program, binding);
 }
 
+/// Why a fragment program that demotes keeps the plain demote where the profile asks to end
+/// demoted invocations in the epilogue (Profile::has_broken_demote_in_pipeline_libraries), or
+/// nullptr when it ends them there. "no demote" for a program without one.
+[[nodiscard]] const char* DeferredDemoteBlocker(const Profile& profile, const IR::Program& program);
+
 /// Words per lane in the buffer of EmitCooperativeHmmaTest: the guest registers a0 a1 a2 a3 b0 b1
 /// c0 c1 as input, then d0 d1 as output.
 constexpr u32 COOPERATIVE_HMMA_TEST_LANE_WORDS = 10;

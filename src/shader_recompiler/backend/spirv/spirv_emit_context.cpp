@@ -728,18 +728,26 @@ void EmitContext::DefineInterfaces(const IR::Program& program) {
     DefineOutputs(program);
 }
 
-void EmitContext::DefineDeferredDemote(const IR::Program& program) {
+const char* DeferredDemoteBlocker(const Profile& profile, const IR::Program& program) {
     // A demoted invocation keeps running as a helper and writes nothing. Where the driver still
     // writes its colours, remember the demote and end the invocation in the epilogue instead.
     // After the last instruction no derivative can need it, so this is the same as the demote,
-    // unless the invocation writes memory, asks whether it is a helper or votes with its warp.
+    // unless the invocation writes memory or reads its warp's votes or registers. Asking whether
+    // it is a helper answers yes once the demote is remembered (EmitIsHelperInvocation): native
+    // programs end their killed invocations early that way (SR_THREAD_KILL, then EXIT).
     const Info& info{program.info};
-    if (stage != Stage::Fragment || !info.uses_demote_to_helper_invocation ||
-        !profile.has_broken_demote_in_pipeline_libraries ||
-        !profile.support_demote_to_helper_invocation || info.uses_is_helper_invocation ||
-        info.uses_subgroup_vote || info.uses_subgroup_shuffles || info.uses_subgroup_mask ||
-        info.uses_subgroup_invocation_id || info.stores_global_memory) {
-        return;
+    if (program.stage != Stage::Fragment || !info.uses_demote_to_helper_invocation) {
+        return "no demote";
+    }
+    if (!profile.has_broken_demote_in_pipeline_libraries ||
+        !profile.support_demote_to_helper_invocation) {
+        return "profile";
+    }
+    if (info.uses_subgroup_vote || info.uses_subgroup_shuffles) {
+        return "warp votes or shuffles";
+    }
+    if (info.stores_global_memory) {
+        return "global memory writes";
     }
     for (const IR::Block* const block : program.blocks) {
         for (const IR::Inst& inst : block->Instructions()) {
@@ -750,9 +758,16 @@ void EmitContext::DefineDeferredDemote(const IR::Program& program) {
                 name.find("WriteShared") != std::string_view::npos ||
                 name.find("ImageWrite") != std::string_view::npos ||
                 name.find("Barrier") != std::string_view::npos) {
-                return;
+                return "memory writes or barriers";
             }
         }
+    }
+    return nullptr;
+}
+
+void EmitContext::DefineDeferredDemote(const IR::Program& program) {
+    if (DeferredDemoteBlocker(profile, program) != nullptr) {
+        return;
     }
     deferred_demote = AddGlobalVariable(TypePointer(spv::StorageClass::Private, U1),
                                         spv::StorageClass::Private, false_value);

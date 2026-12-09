@@ -643,7 +643,12 @@ Id EmitSampleId(EmitContext& ctx) {
 }
 
 Id EmitIsHelperInvocation(EmitContext& ctx) {
-    return ctx.OpLoad(ctx.U1, ctx.is_helper_invocation);
+    const Id is_helper{ctx.OpLoad(ctx.U1, ctx.is_helper_invocation)};
+    if (Sirit::ValidId(ctx.deferred_demote)) {
+        // An invocation whose demote waits for the epilogue answers as the helper it would be
+        return ctx.OpLogicalOr(ctx.U1, is_helper, ctx.OpLoad(ctx.U1, ctx.deferred_demote));
+    }
+    return is_helper;
 }
 
 Id EmitSR_WScaleFactorXY(EmitContext& ctx) {
