@@ -183,17 +183,21 @@ struct Job {
     ComputeControl control{};
     /// EDEN_NX2_COMPUTE_SPIRV_LOG: the program's control section, for its .ctl log
     std::vector<u8> raw_control;
-    /// EDEN_NX2_COMPUTE_PRECOMPILE: guessed as the program's own constants (constant buffer 1),
-    /// the last 0x100 bytes of its code. Not right for every compute program: the BRX family of
-    /// 541ba22d44898196 reads its table (0x2320, 0x2340, 0x2360 at runtime) from elsewhere.
+    /// EDEN_NX2_COMPUTE_SPIRV_LOG: the program's whole code allocation, for the code dump
+    std::vector<u8> raw_allocation;
+    /// EDEN_NX2_COMPUTE_PRECOMPILE: the program's own constants (constant buffer 1, which holds
+    /// its BRX branch tables): its code allocation from the instruction allocation on (control
+    /// section +64 to +68). The code itself ends before that (+56), so its last bytes are code.
     std::vector<u8> bank1;
 };
 
 /// EDEN_NX2_COMPUTE_SPIRV_LOG=<file>: <file>.ctl gets one line per converted compute program with
 /// its shader hash and the words of its control section from byte 80.
 /// EDEN_NX2_COMPUTE_CODE_DUMP=<hash>,... (or * for all): those programs' game-file code and
-/// control section go to <file>.<hash>.code and <file>.<hash>.control.
-void LogComputeControl(u64 shader_hash, std::span<const u8> control, std::span<const u8> code) {
+/// control section go to <file>.<hash>.code and <file>.<hash>.control, its whole code allocation
+/// to <file>.<hash>.alloc and its constant buffer 1 to <file>.<hash>.bank1.
+void LogComputeControl(u64 shader_hash, std::span<const u8> control, std::span<const u8> code,
+                       std::span<const u8> allocation, std::span<const u8> bank1) {
     const char* const log_path = std::getenv("EDEN_NX2_COMPUTE_SPIRV_LOG");
     static std::FILE* const file = [log_path] {
         return log_path != nullptr && *log_path != '\0'
@@ -215,6 +219,8 @@ void LogComputeControl(u64 shader_hash, std::span<const u8> control, std::span<c
         };
         write("code", code);
         write("control", control);
+        write("alloc", allocation);
+        write("bank1", bank1);
     }
     std::string line = fmt::format("ctl shader={:016x} words80=", shader_hash);
     for (size_t offset = 80; offset + 4 <= control.size() && offset < 160; offset += 4) {
@@ -227,9 +233,6 @@ void LogComputeControl(u64 shader_hash, std::span<const u8> control, std::span<c
     std::fprintf(file, "%s\n", line.c_str());
     std::fflush(file);
 }
-
-/// Where the program's own constants are guessed to be: the end of its code (see Job::bank1)
-constexpr size_t ProgramConstantsSize = 0x100;
 
 struct JobResult {
     bool ok{};
@@ -334,7 +337,8 @@ private:
             if (!job.raw_control.empty()) {
                 u64 shader_hash;
                 std::memcpy(&shader_hash, result.compute_key.data(), sizeof(shader_hash));
-                LogComputeControl(shader_hash, job.raw_control, job.program);
+                LogComputeControl(shader_hash, job.raw_control, job.program, job.raw_allocation,
+                                  job.bank1);
             }
         } catch (const std::exception& e) {
             LOG_DEBUG(Render_Vulkan, "Shader precache: conversion failed: {}", e.what());
@@ -799,9 +803,15 @@ Result BuildWarmFilesWith(Core::System& system, const fs::path& game_path, u64 t
         job.program.assign(record.code.begin(), record.code.end());
         if (log_control) {
             job.raw_control.assign(record.control.begin(), record.control.end());
+            job.raw_allocation.assign(record.allocation.begin(), record.allocation.end());
         }
-        if (with_bank1 && record.code.size() >= ProgramConstantsSize) {
-            job.bank1.assign(record.code.end() - ProgramConstantsSize, record.code.end());
+        if (with_bank1 && record.control.size() >= 72) {
+            u32 instructions;
+            std::memcpy(&instructions, record.control.data() + 64, sizeof(instructions));
+            if (instructions < record.allocation.size()) {
+                const auto constants = record.allocation.subspan(instructions);
+                job.bank1.assign(constants.begin(), constants.end());
+            }
         }
         converter->Push(std::move(job));
         while (converter->Pending() > MaxPendingJobs && !stop.stop_requested()) {

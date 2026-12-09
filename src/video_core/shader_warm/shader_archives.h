@@ -49,6 +49,10 @@ struct ShaderRecord {
     /// Programs the container links into one program (a BNSH variation, a BAHS program, a
     /// SHDROUNC variation) share this id; it is unique in the process (NextRecordGroups).
     u64 group{};
+    /// Compute: the program's whole code allocation as the control section declares it (+68),
+    /// from the code's start; it holds the program's own constants (constant buffer 1) from the
+    /// instruction allocation (+64) on. Empty when the container does not hold it.
+    std::span<const u8> allocation;
 };
 
 /// Reserves `count` consecutive record group ids and returns the first.
